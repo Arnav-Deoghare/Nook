@@ -1,0 +1,769 @@
+package com.arnav.nook.data
+
+import androidx.room.withTransaction
+import com.arnav.nook.crypto.Identity
+import com.arnav.nook.crypto.MediaCrypto
+import com.arnav.nook.crypto.Pairing
+import com.arnav.nook.crypto.PairingResult
+import com.arnav.nook.crypto.Session
+import com.arnav.nook.crypto.SessionState
+import com.arnav.nook.data.db.IdentityEntity
+import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.NookDatabase
+import com.arnav.nook.data.db.OutboxEntity
+import com.arnav.nook.data.db.PeerEntity
+import com.arnav.nook.data.db.hasMedia
+import com.arnav.nook.data.db.kind
+import com.arnav.nook.data.db.preview
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.util.Base64
+import java.util.UUID
+
+/** What one relay event turned out to be. */
+class Received(
+    /** A new chat message, worth a notification. */
+    val message: MessageEntity? = null,
+    /** The other phone says they are typing right now. */
+    val typing: Boolean = false,
+    /** Any message from them ends "typing…". */
+    val stopTyping: Boolean = false,
+)
+
+/**
+ * All chat logic in one place. Every change to the ratchet state happens under one lock and inside
+ * one database transaction together with whatever it belongs to, so a crash can never reuse a key.
+ *
+ * Wire payloads (always inside the encryption):
+ *   {"t":"m","id","b","ts","rp"?,"ex"?}  message; rp = id it replies to, ex = disappearing timer (s)
+ *   {"t":"r","ts"}                       read everything you sent up to ts
+ *   {"t":"x","id","e"}                   reaction on message id ("" removes it)
+ *   {"t":"e","id","b"}                   edit of the sender's own message
+ *   {"t":"d","id"}                       delete the sender's own message for both
+ *   {"t":"dt","s"}                       disappearing-messages timer for the chat (0 = off)
+ *   {"t":"ty","ts"}                      typing (sent directly, never queued)
+ *   {"t":"p","id","b","ts","u","k","h","w","ht","th"?,"vo"?,"rp"?,"ex"?}
+ *                                        photo: b = caption, u = where the relay holds the encrypted
+ *                                        file, k = its key, h = SHA-256 of the encrypted file,
+ *                                        th = tiny preview, vo = view once
+ *                                        kd = kind (1 photo, 2 video, 3 voice, 4 file; missing = photo),
+ *                                        n = file name, mt = type, sz = size, du = length (ms), wf = waveform
+ *   {"t":"o","id"}                       I opened your view-once photo or video
+ */
+class ChatRepository(private val db: NookDatabase, private val photos: PhotoStore) {
+
+    private val lock = Mutex()
+    private val messages = db.messageDao()
+    private val peers = db.peerDao()
+
+    val peer: Flow<PeerEntity?> = peers.observe()
+    val chatMessages: Flow<List<MessageEntity>> = messages.observeChat()
+    val scheduledMessages: Flow<List<MessageEntity>> = messages.observeScheduled()
+    val starredMessages: Flow<List<MessageEntity>> = messages.observeStarred()
+
+    suspend fun currentPeer(): PeerEntity? = peers.get()
+
+    suspend fun identity(): Identity {
+        lock.withLock {
+            val stored = db.identityDao().get()
+            if (stored != null) return Identity(stored.privateKey, stored.publicKey)
+            val fresh = Identity.generate()
+            db.identityDao().put(IdentityEntity(privateKey = fresh.privateKey, publicKey = fresh.publicKey))
+            return fresh
+        }
+    }
+
+    // ---------------------------------------------------------------- pairing
+
+    /** Throws [Pairing.SamePhoneException] if the user scanned their own code. */
+    suspend fun preview(peerPublicKey: ByteArray): PairingResult = Pairing.derive(identity(), peerPublicKey)
+
+    suspend fun pair(name: String, peerPublicKey: ByteArray) {
+        val result = preview(peerPublicKey)
+        lock.withLock {
+            peers.put(
+                PeerEntity(
+                    name = name.trim().ifBlank { "Them" },
+                    publicKey = peerPublicKey,
+                    safetyCode = result.safetyCode,
+                    inboxTopic = result.inboxTopic,
+                    outboxTopic = result.outboxTopic,
+                    sendChain = result.session.sendChain,
+                    sendCounter = 0,
+                    recvChain = result.session.recvChain,
+                    recvCounter = 0,
+                    skipped = Session.encodeSkipped(emptyMap()),
+                    lastRelayId = null,
+                    pairedAt = System.currentTimeMillis(),
+                )
+            )
+        }
+    }
+
+    suspend fun rename(name: String) = peers.rename(name.trim().ifBlank { "Them" })
+
+    // ---------------------------------------------------------------- sending
+
+    /** Bytes the text would take on the wire; the UI uses it to stop over-long messages. */
+    fun payloadSize(text: String, replyTo: String?): Int =
+        messageJson(PLACEHOLDER_ID, text, 0L, replyTo, 999_999_999L).toString().toByteArray().size
+
+    fun fits(text: String, replyTo: String?) = payloadSize(text, replyTo) <= Session.MAX_PLAINTEXT
+
+    private fun messageJson(id: String, text: String, ts: Long, replyTo: String?, expireSeconds: Long): JSONObject {
+        val json = JSONObject().put("t", "m").put("id", id).put("b", text).put("ts", ts)
+        if (replyTo != null) json.put("rp", replyTo)
+        if (expireSeconds > 0) json.put("ex", expireSeconds)
+        return json
+    }
+
+    /** Encrypts and queues one payload. Call only under [lock] and inside a transaction. */
+    private suspend fun enqueue(json: JSONObject, messageId: String? = null): Boolean {
+        val peer = peers.get() ?: return false
+        val enc = Session.encrypt(peer.session(), json.toString().toByteArray())
+        peers.put(peer.with(enc.state))
+        db.outboxDao().add(OutboxEntity(topic = peer.outboxTopic, payload = b64(enc.envelope), messageId = messageId))
+        return true
+    }
+
+    /** Encrypts, stores and queues a message. Returns false if it is too long. */
+    suspend fun send(text: String, replyTo: String? = null): Boolean {
+        val body = text.trim()
+        if (body.isEmpty()) return true
+        if (!fits(body, replyTo)) return false
+        lock.withLock {
+            db.withTransaction {
+                val peer = peers.get() ?: return@withTransaction
+                sendLocked(UUID.randomUUID().toString(), body, replyTo, peer.disappearSeconds, existing = null)
+                Unit
+            }
+        }
+        return true
+    }
+
+    private suspend fun sendLocked(id: String, body: String, replyTo: String?, expireSeconds: Long, existing: MessageEntity?) {
+        val now = System.currentTimeMillis()
+        val expireAt = if (expireSeconds > 0) now + expireSeconds * 1000 else null
+        val msg = MessageEntity(
+            seq = existing?.seq ?: 0,
+            id = id,
+            outgoing = true,
+            body = body,
+            sentAt = now,
+            localAt = now,
+            status = MessageEntity.PENDING,
+            replyTo = replyTo,
+            expireAt = expireAt,
+            starred = existing?.starred ?: false,
+        )
+        if (existing != null) messages.update(msg) else messages.insert(msg)
+        enqueue(messageJson(id, body, now, replyTo, expireSeconds), messageId = id)
+    }
+
+    /** Saves a message to be sent at [at]. Nothing is encrypted until then. */
+    suspend fun schedule(text: String, replyTo: String?, at: Long): Boolean {
+        val body = text.trim()
+        if (body.isEmpty()) return true
+        if (!fits(body, replyTo)) return false
+        messages.insert(
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                outgoing = true,
+                body = body,
+                sentAt = at,
+                localAt = at,
+                status = MessageEntity.SCHEDULED,
+                replyTo = replyTo,
+                scheduledAt = at,
+            )
+        )
+        return true
+    }
+
+    /** Sends every scheduled message whose time has come. Returns how many were queued. */
+    suspend fun sendDueScheduled(now: Long = System.currentTimeMillis()): Int = lock.withLock {
+        var count = 0
+        db.withTransaction {
+            val peer = peers.get() ?: return@withTransaction
+            for (m in messages.dueScheduled(now)) {
+                sendLocked(m.id, m.body, m.replyTo, peer.disappearSeconds, existing = m)
+                count++
+            }
+            Unit
+        }
+        count
+    }
+
+    suspend fun nextScheduledAt(): Long? = messages.nextScheduledAt()
+
+    suspend fun sendScheduledNow(id: String): Int {
+        val m = messages.get(id) ?: return 0
+        if (m.status != MessageEntity.SCHEDULED) return 0
+        messages.update(m.copy(scheduledAt = 0))
+        return sendDueScheduled()
+    }
+
+    suspend fun cancelScheduled(id: String) {
+        val m = messages.get(id) ?: return
+        if (m.status == MessageEntity.SCHEDULED) messages.delete(id)
+    }
+
+    // ---------------------------------------------------------------- edits, deletes, reactions
+
+    /** Changes the text of one of my messages on both phones. False if too long or not allowed. */
+    suspend fun edit(id: String, newText: String): Boolean {
+        val body = newText.trim()
+        if (body.isEmpty()) return false
+        val json = JSONObject().put("t", "e").put("id", id).put("b", body)
+        if (json.toString().toByteArray().size > Session.MAX_PLAINTEXT) return false
+        lock.withLock {
+            var ok = false
+            db.withTransaction {
+                val m = messages.get(id) ?: return@withTransaction
+                if (!m.outgoing || m.deleted || m.system) return@withTransaction
+                if (m.body == body) {
+                    ok = true
+                    return@withTransaction
+                }
+                if (m.status == MessageEntity.SCHEDULED) {
+                    messages.update(m.copy(body = body))
+                } else {
+                    messages.update(m.copy(body = body, edited = true))
+                    enqueue(json)
+                }
+                ok = true
+                Unit
+            }
+            return ok
+        }
+    }
+
+    /** Deletes one of my messages on both phones; it shows as "Message deleted". */
+    suspend fun deleteForBoth(id: String) {
+        lock.withLock {
+            db.withTransaction {
+                val m = messages.get(id) ?: return@withTransaction
+                if (!m.outgoing || m.deleted || m.system) return@withTransaction
+                if (m.status == MessageEntity.SCHEDULED) {
+                    messages.delete(id)
+                    return@withTransaction
+                }
+                photos.delete(m.mediaFile)
+                messages.update(m.tombstone())
+                enqueue(JSONObject().put("t", "d").put("id", id))
+                Unit
+            }
+        }
+    }
+
+    /** Sets my reaction on a message; choosing the same emoji again removes it. */
+    suspend fun react(id: String, emoji: String) {
+        lock.withLock {
+            db.withTransaction {
+                val m = messages.get(id) ?: return@withTransaction
+                if (m.deleted || m.system || m.status == MessageEntity.SCHEDULED) return@withTransaction
+                val next = if (m.myReaction == emoji) null else emoji
+                messages.update(m.copy(myReaction = next))
+                enqueue(JSONObject().put("t", "x").put("id", id).put("e", next ?: ""))
+                Unit
+            }
+        }
+    }
+
+    suspend fun setStar(id: String, starred: Boolean) {
+        val m = messages.get(id) ?: return
+        if (m.deleted || m.system || m.starred == starred) return
+        messages.update(m.copy(starred = starred))
+    }
+
+    suspend fun toggleStar(id: String) {
+        val m = messages.get(id) ?: return
+        if (m.deleted || m.system) return
+        messages.update(m.copy(starred = !m.starred))
+    }
+
+    /** Sets the disappearing timer for both phones and leaves a notice in the chat. */
+    suspend fun setDisappearing(seconds: Long) {
+        lock.withLock {
+            db.withTransaction {
+                val peer = peers.get() ?: return@withTransaction
+                if (peer.disappearSeconds == seconds) return@withTransaction
+                peers.setDisappear(seconds)
+                insertNotice("You " + disappearNotice(seconds))
+                enqueue(JSONObject().put("t", "dt").put("s", seconds))
+                Unit
+            }
+        }
+    }
+
+    /**
+     * Builds a "typing" envelope to post straight away (never queued: a late typing signal is
+     * useless). The ratchet copes fine if this one is lost.
+     */
+    suspend fun typingEnvelope(): OutboxEntity? = lock.withLock {
+        var out: OutboxEntity? = null
+        db.withTransaction {
+            val peer = peers.get() ?: return@withTransaction
+            val payload = JSONObject().put("t", "ty").put("ts", System.currentTimeMillis()).toString().toByteArray()
+            val enc = Session.encrypt(peer.session(), payload)
+            peers.put(peer.with(enc.state))
+            out = OutboxEntity(topic = peer.outboxTopic, payload = b64(enc.envelope), messageId = null)
+            Unit
+        }
+        out
+    }
+
+    /**
+     * Marks incoming messages read. Returns true if a read receipt was queued (so the caller can
+     * flush the outbox). Only one receipt is sent per batch, to save relay quota.
+     */
+    suspend fun markRead(sendReceipt: Boolean): Boolean = lock.withLock {
+        var queued = false
+        db.withTransaction {
+            val newest = messages.newestUnreadSentAt() ?: return@withTransaction
+            messages.markAllRead(System.currentTimeMillis())
+            if (!sendReceipt) return@withTransaction
+            queued = enqueue(JSONObject().put("t", "r").put("ts", newest))
+            Unit
+        }
+        queued
+    }
+
+    // ---------------------------------------------------------------- receiving
+
+    /** Handles one relay event. Junk from strangers and duplicates are dropped silently. */
+    suspend fun receive(relayId: String, text: String): Received = lock.withLock {
+        var result = Received()
+        db.withTransaction {
+            val peer = peers.get() ?: return@withTransaction
+            val envelope = try { Base64.getDecoder().decode(text.trim()) } catch (e: IllegalArgumentException) { null }
+            val dec = envelope?.let { Session.decrypt(peer.session(), it) }
+            if (dec == null) {
+                peers.setLastRelayId(relayId)
+                return@withTransaction
+            }
+            peers.put(peer.with(dec.state, relayId))
+            val json = try { JSONObject(String(dec.plaintext)) } catch (e: Exception) { return@withTransaction }
+            result = handle(json, peer)
+            Unit
+        }
+        result
+    }
+
+    private suspend fun handle(json: JSONObject, peer: PeerEntity): Received {
+        val now = System.currentTimeMillis()
+        val targetId = json.optString("id")
+        when (json.optString("t")) {
+            "m" -> {
+                val ex = json.optLong("ex", 0)
+                val msg = MessageEntity(
+                    id = targetId.ifBlank { UUID.randomUUID().toString() },
+                    outgoing = false,
+                    body = json.optString("b"),
+                    sentAt = json.optLong("ts", now),
+                    localAt = now,
+                    status = MessageEntity.UNREAD,
+                    replyTo = json.optString("rp").ifBlank { null },
+                    expireAt = if (ex > 0) now + ex * 1000 else null,
+                )
+                val inserted = messages.insert(msg) != -1L
+                return Received(message = if (inserted) msg else null, stopTyping = true)
+            }
+            "r" -> messages.markSeenUpTo(json.optLong("ts"), now)
+            "x" -> {
+                val m = messages.get(targetId)
+                if (m != null && !m.deleted) messages.update(m.copy(theirReaction = json.optString("e").ifBlank { null }))
+            }
+            "e" -> {
+                val m = messages.get(targetId)
+                val body = json.optString("b")
+                if (m != null && !m.outgoing && !m.deleted && body.isNotBlank()) {
+                    messages.update(m.copy(body = body, edited = true))
+                }
+                return Received(stopTyping = true)
+            }
+            "d" -> {
+                val m = messages.get(targetId)
+                if (m != null && !m.outgoing) {
+                    photos.delete(m.mediaFile)
+                    messages.update(m.tombstone())
+                }
+            }
+            "dt" -> {
+                val s = json.optLong("s", 0).coerceAtLeast(0)
+                if (s != peer.disappearSeconds) {
+                    peers.setDisappear(s)
+                    insertNotice(peer.name + " " + disappearNotice(s))
+                }
+            }
+            "p" -> {
+                val ex = json.optLong("ex", 0)
+                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
+                val url = json.optString("u")
+                val viewOnce = json.optBoolean("vo", false)
+                val kind = json.optInt("kd", MessageEntity.KIND_PHOTO).let {
+                    if (it in MessageEntity.KIND_PHOTO..MessageEntity.KIND_FILE) it else MessageEntity.KIND_FILE
+                }
+                val msg = MessageEntity(
+                    id = targetId.ifBlank { UUID.randomUUID().toString() },
+                    outgoing = false,
+                    body = json.optString("b"),
+                    sentAt = json.optLong("ts", now),
+                    localAt = now,
+                    status = MessageEntity.UNREAD,
+                    replyTo = json.optString("rp").ifBlank { null },
+                    expireAt = if (ex > 0) now + ex * 1000 else null,
+                    isPhoto = kind == MessageEntity.KIND_PHOTO,
+                    viewOnce = viewOnce && (kind == MessageEntity.KIND_PHOTO || kind == MessageEntity.KIND_VIDEO),
+                    mediaKind = kind,
+                    mediaName = json.optString("n").ifBlank { null }?.replace(Regex("[\\\\/:*?\"<>|]"), "_")?.take(120),
+                    mediaMime = json.optString("mt").ifBlank { null },
+                    mediaSize = json.optLong("sz"),
+                    mediaDuration = json.optLong("du"),
+                    waveform = json.optString("wf").ifBlank { null }?.let {
+                        try { Base64.getDecoder().decode(it) } catch (e: Exception) { null }
+                    },
+                    mediaState = if (key != null && key.size == 32 && url.startsWith("https://")) {
+                        MessageEntity.MEDIA_DOWNLOADING
+                    } else {
+                        MessageEntity.MEDIA_GONE
+                    },
+                    mediaUrl = url,
+                    mediaKey = key,
+                    mediaHash = json.optString("h"),
+                    mediaWidth = json.optInt("w"),
+                    mediaHeight = json.optInt("ht"),
+                    thumb = if (viewOnce) null else json.optString("th").ifBlank { null }?.let {
+                        try { Base64.getDecoder().decode(it) } catch (e: Exception) { null }
+                    },
+                )
+                val inserted = messages.insert(msg) != -1L
+                return Received(message = if (inserted) msg else null, stopTyping = true)
+            }
+            "o" -> {
+                val m = messages.get(targetId)
+                if (m != null && m.outgoing && m.viewOnce) messages.update(m.copy(opened = true))
+            }
+            "ty" -> {
+                val ts = json.optLong("ts")
+                return Received(typing = kotlin.math.abs(now - ts) < 20_000)
+            }
+        }
+        return Received()
+    }
+
+    private suspend fun insertNotice(text: String) {
+        val now = System.currentTimeMillis()
+        messages.insert(
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                outgoing = true,
+                body = text,
+                sentAt = now,
+                localAt = now,
+                status = MessageEntity.READ,
+                system = true,
+            )
+        )
+    }
+
+    private fun MessageEntity.tombstone() = copy(
+        body = "", deleted = true, starred = false, myReaction = null, theirReaction = null,
+        mediaState = MessageEntity.MEDIA_NONE, mediaUrl = null, mediaKey = null, mediaFile = null, thumb = null,
+    )
+
+    // ---------------------------------------------------------------- outbox and housekeeping
+
+    /** The oldest queued envelope, or null when everything has been delivered to the relay. */
+    suspend fun nextOutgoing(): OutboxEntity? = db.outboxDao().first()
+
+    suspend fun markPosted(item: OutboxEntity) {
+        db.withTransaction {
+            db.outboxDao().remove(item.seq)
+            item.messageId?.let { messages.markPosted(it, System.currentTimeMillis()) }
+            Unit
+        }
+    }
+
+    suspend fun get(id: String): MessageEntity? = messages.get(id)
+
+    suspend fun unreadCount(): Int = messages.unreadCount()
+
+    suspend fun unreadMessages(): List<MessageEntity> = messages.unreadMessages()
+
+    suspend fun deleteMessage(id: String) {
+        photos.delete(messages.get(id)?.mediaFile)
+        messages.delete(id)
+    }
+
+    suspend fun deleteAllMessages() {
+        messages.deleteAll()
+        photos.deleteAll()
+    }
+
+    suspend fun deleteExpired(now: Long = System.currentTimeMillis()): Int {
+        for (f in messages.expiredMediaFiles(now)) photos.delete(f)
+        return messages.deleteExpired(now)
+    }
+
+    // ---------------------------------------------------------------- photos
+
+    /** True if a caption leaves enough room in one relay message for the photo's details. */
+    fun captionFits(caption: String) = payloadSize(caption, null) + PHOTO_OVERHEAD <= Session.MAX_PLAINTEXT
+
+    /** Everything about a piece of media being sent, before encryption. */
+    class MediaOut(
+        val kind: Int,
+        val plain: ByteArray,
+        val width: Int = 0,
+        val height: Int = 0,
+        val durationMs: Long = 0,
+        val name: String? = null,
+        val mime: String? = null,
+        val thumb: ByteArray? = null,
+        val waveform: ByteArray? = null,
+    )
+
+    suspend fun sendPhoto(photo: PhotoStore.Prepared, caption: String, viewOnce: Boolean, replyTo: String?): Boolean =
+        sendMedia(
+            MediaOut(MessageEntity.KIND_PHOTO, photo.jpeg, photo.width, photo.height, thumb = photo.thumb, mime = "image/jpeg"),
+            caption, viewOnce, replyTo,
+        )
+
+    /**
+     * Encrypts media into this phone's media folder and queues it for upload. The chat message
+     * itself is sent once the relay has the encrypted file (see [completeUpload]).
+     */
+    suspend fun sendMedia(media: MediaOut, caption: String, viewOnce: Boolean, replyTo: String?): Boolean {
+        val text = caption.trim()
+        if (!captionFits(text)) return false
+        if (media.plain.size > MAX_MEDIA_BYTES) return false
+        val canViewOnce = media.kind == MessageEntity.KIND_PHOTO || media.kind == MessageEntity.KIND_VIDEO
+        val once = viewOnce && canViewOnce
+        val key = MediaCrypto.newKey()
+        val sealed = MediaCrypto.seal(key, media.plain)
+        val file = photos.newFileName()
+        photos.write(file, sealed)
+        val now = System.currentTimeMillis()
+        val disappear = peers.get()?.disappearSeconds ?: 0
+        messages.insert(
+            MessageEntity(
+                id = UUID.randomUUID().toString(),
+                outgoing = true,
+                body = text,
+                sentAt = now,
+                localAt = now,
+                status = MessageEntity.PENDING,
+                replyTo = replyTo,
+                expireAt = if (disappear > 0) now + disappear * 1000 else null,
+                isPhoto = media.kind == MessageEntity.KIND_PHOTO,
+                viewOnce = once,
+                mediaState = MessageEntity.MEDIA_UPLOADING,
+                mediaKey = key,
+                mediaHash = MediaCrypto.digest(sealed),
+                mediaFile = file,
+                mediaWidth = media.width,
+                mediaHeight = media.height,
+                thumb = if (once) null else media.thumb,
+                mediaKind = media.kind,
+                mediaName = media.name?.take(120),
+                mediaMime = media.mime,
+                mediaSize = media.plain.size.toLong(),
+                mediaDuration = media.durationMs,
+                waveform = media.waveform,
+            )
+        )
+        return true
+    }
+
+    suspend fun pendingUploads(): List<MessageEntity> = messages.pendingUploads()
+
+    suspend fun pendingDownloads(): List<MessageEntity> = messages.pendingDownloads()
+
+    suspend fun readSealed(m: MessageEntity): ByteArray? = m.mediaFile?.let { photos.readSealed(it) }
+
+    /** The relay has the encrypted file: send the message that tells the other phone how to fetch it. */
+    suspend fun completeUpload(id: String, url: String) {
+        lock.withLock {
+            db.withTransaction {
+                val m = messages.get(id) ?: return@withTransaction
+                if (m.deleted || m.mediaState != MessageEntity.MEDIA_UPLOADING) return@withTransaction
+                val key = m.mediaKey ?: return@withTransaction
+                val json = JSONObject()
+                    .put("t", "p").put("id", m.id).put("b", m.body).put("ts", m.sentAt)
+                    .put("u", url).put("k", b64(key)).put("h", m.mediaHash.orEmpty())
+                    .put("w", m.mediaWidth).put("ht", m.mediaHeight)
+                if (m.viewOnce) json.put("vo", true)
+                if (m.replyTo != null) json.put("rp", m.replyTo)
+                json.put("kd", m.kind)
+                m.mediaName?.let { json.put("n", it) }
+                m.mediaMime?.let { json.put("mt", it) }
+                if (m.mediaSize > 0) json.put("sz", m.mediaSize)
+                if (m.mediaDuration > 0) json.put("du", m.mediaDuration)
+                m.waveform?.let { json.put("wf", b64(it)) }
+                m.expireAt?.let { json.put("ex", ((it - m.sentAt) / 1000).coerceAtLeast(1)) }
+                val thumb = m.thumb
+                if (thumb != null && json.toString().length + thumb.size * 2 < Session.MAX_PLAINTEXT) {
+                    json.put("th", b64(thumb))
+                }
+                enqueue(json, messageId = m.id)
+                if (m.viewOnce) {
+                    // My own copy of a view-once photo goes as soon as it's on its way.
+                    photos.delete(m.mediaFile)
+                    messages.update(
+                        m.copy(mediaUrl = url, mediaState = MessageEntity.MEDIA_READY, mediaKey = null, mediaFile = null)
+                    )
+                } else {
+                    messages.update(m.copy(mediaUrl = url, mediaState = MessageEntity.MEDIA_READY, mediaError = null))
+                }
+                Unit
+            }
+        }
+    }
+
+    suspend fun failUpload(id: String, reason: String) {
+        val m = messages.get(id) ?: return
+        if (m.mediaState == MessageEntity.MEDIA_UPLOADING) {
+            messages.update(m.copy(mediaState = MessageEntity.MEDIA_FAILED, mediaError = reason))
+        }
+    }
+
+    suspend fun noteUploadProblem(id: String, reason: String?) {
+        val m = messages.get(id) ?: return
+        if (m.mediaError != reason) messages.update(m.copy(mediaError = reason))
+    }
+
+    suspend fun retryUpload(id: String) {
+        val m = messages.get(id) ?: return
+        if (m.mediaState == MessageEntity.MEDIA_FAILED) {
+            messages.update(m.copy(mediaState = MessageEntity.MEDIA_UPLOADING, mediaError = null))
+        }
+    }
+
+    /** Stores a downloaded photo after checking it is exactly the file the sender encrypted. */
+    suspend fun completeDownload(id: String, sealed: ByteArray) {
+        val m = messages.get(id) ?: return
+        if (m.mediaState != MessageEntity.MEDIA_DOWNLOADING) return
+        val key = m.mediaKey
+        if (key == null || MediaCrypto.digest(sealed) != m.mediaHash || MediaCrypto.open(key, sealed) == null) {
+            messages.update(m.copy(mediaState = MessageEntity.MEDIA_GONE, mediaUrl = null, mediaKey = null))
+            return
+        }
+        val file = photos.newFileName()
+        photos.write(file, sealed)
+        messages.update(m.copy(mediaState = MessageEntity.MEDIA_READY, mediaFile = file, mediaUrl = null))
+    }
+
+    suspend fun markGone(id: String) {
+        val m = messages.get(id) ?: return
+        messages.update(m.copy(mediaState = MessageEntity.MEDIA_GONE, mediaUrl = null, mediaKey = null))
+    }
+
+    /** After their view-once photo has been looked at: destroy it here and tell them. */
+    suspend fun finishViewOnce(id: String) {
+        lock.withLock {
+            db.withTransaction {
+                val m = messages.get(id) ?: return@withTransaction
+                if (m.outgoing || !m.viewOnce || m.opened) return@withTransaction
+                photos.delete(m.mediaFile)
+                messages.update(
+                    m.copy(
+                        opened = true, mediaState = MessageEntity.MEDIA_GONE,
+                        mediaKey = null, mediaFile = null, mediaUrl = null,
+                    )
+                )
+                enqueue(JSONObject().put("t", "o").put("id", id))
+                Unit
+            }
+        }
+    }
+
+    suspend fun search(query: String): List<MessageEntity> {
+        val q = query.trim()
+        if (q.isEmpty()) return emptyList()
+        val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return messages.search(escaped)
+    }
+
+    suspend fun exportText(): String {
+        val peerName = peers.get()?.name ?: "Them"
+        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
+        return buildString {
+            appendLine("Nook chat export")
+            appendLine()
+            for (m in messages.all()) {
+                append('[').append(fmt.format(java.util.Date(m.sentAt))).append("] ")
+                when {
+                    m.system -> appendLine(m.body)
+                    m.hasMedia && !m.deleted -> {
+                        append(if (m.outgoing) "Me" else peerName).append(": ").append(m.preview())
+                        if (m.kind != MessageEntity.KIND_PHOTO && m.body.isNotBlank()) append(" ").append(m.body)
+                        appendLine()
+                    }
+                    m.deleted -> append(if (m.outgoing) "Me" else peerName).appendLine(": (deleted)")
+                    else -> {
+                        append(if (m.outgoing) "Me" else peerName).append(": ")
+                        append(m.body)
+                        if (m.edited) append(" (edited)")
+                        appendLine()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun PeerEntity.session() = SessionState(
+        sendChain = sendChain,
+        sendCounter = sendCounter,
+        recvChain = recvChain,
+        recvCounter = recvCounter,
+        skipped = Session.decodeSkipped(skipped),
+    )
+
+    private fun PeerEntity.with(s: SessionState, relayId: String? = lastRelayId) = PeerEntity(
+        id = id,
+        name = name,
+        publicKey = publicKey,
+        safetyCode = safetyCode,
+        inboxTopic = inboxTopic,
+        outboxTopic = outboxTopic,
+        sendChain = s.sendChain,
+        sendCounter = s.sendCounter,
+        recvChain = s.recvChain,
+        recvCounter = s.recvCounter,
+        skipped = Session.encodeSkipped(s.skipped),
+        lastRelayId = relayId,
+        pairedAt = pairedAt,
+        disappearSeconds = disappearSeconds,
+    )
+
+    private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
+
+    companion object {
+        private const val PLACEHOLDER_ID = "00000000-0000-0000-0000-000000000000"
+
+        /** Room a photo message needs besides its caption (address, key, hash, size, preview). */
+        private const val PHOTO_OVERHEAD = 1_900
+
+        /** The free relay takes files up to 15 MB; this leaves room for the encryption overhead. */
+        const val MAX_MEDIA_BYTES = 14_500_000
+
+        /** Choices offered in the UI, in seconds. */
+        val DISAPPEAR_OPTIONS = listOf(0L, 3_600L, 86_400L, 604_800L, 2_592_000L)
+
+        fun disappearLabel(seconds: Long): String = when (seconds) {
+            0L -> "Off"
+            3_600L -> "1 hour"
+            86_400L -> "24 hours"
+            604_800L -> "7 days"
+            2_592_000L -> "30 days"
+            else -> "${seconds / 3600} hours"
+        }
+
+        private fun disappearNotice(seconds: Long) =
+            if (seconds == 0L) "turned off disappearing messages"
+            else "set messages to disappear after ${disappearLabel(seconds)}"
+    }
+}

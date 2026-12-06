@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A rounded doorway (a nook) with a small warm light inside. 108dp canvas, art kept in the 66dp safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/nook_accent"
+        android:pathData="M36,76 L36,50 A18,18 0 0 1 72,50 L72,76 L64,76 L64,50 A10,10 0 0 0 44,50 L44,76 Z" />
+    <path
+        android:fillColor="@color/nook_accent"
+        android:pathData="M54,58 m-5,0 a5,5 0 1 0 10,0 a5,5 0 1 0 -10,0" />
+</vector>

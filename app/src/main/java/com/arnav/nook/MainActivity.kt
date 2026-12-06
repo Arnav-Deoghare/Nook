@@ -1,0 +1,112 @@
+package com.arnav.nook
+
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import com.arnav.nook.lock.LockScreen
+import com.arnav.nook.ui.theme.NookTheme
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+
+class MainActivity : FragmentActivity() {
+
+    private val locked = mutableStateOf(false)
+    private var promptShowing = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val container = applicationContext.appContainer
+        locked.value = container.settings.appLock.value
+
+        lifecycleScope.launch {
+            combine(container.settings.blockScreenshots, container.forceSecure) { a, b -> a || b }.collect { block ->
+                if (block) {
+                    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+        }
+
+        setContent {
+            val dark by container.settings.dark.collectAsState()
+            val ready by container.ready.collectAsState()
+            val isLocked by locked
+            NookTheme(darkTheme = dark) {
+                when {
+                    !ready -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+                    isLocked -> LockScreen(onUnlock = ::askToUnlock)
+                    else -> NookApp()
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        appContainer.startRelayIfPaired(this)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (locked.value) askToUnlock()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (appContainer.settings.appLock.value && !isChangingConfigurations) locked.value = true
+    }
+
+    private fun askToUnlock() {
+        if (promptShowing) return
+        if (!canAuthenticate(this)) {
+            // No screen lock on the phone, so there is nothing to check against.
+            locked.value = false
+            return
+        }
+        promptShowing = true
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    promptShowing = false
+                    locked.value = false
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    promptShowing = false
+                }
+            },
+        )
+        prompt.authenticate(
+            BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Nook")
+                .setAllowedAuthenticators(AUTHENTICATORS)
+                .build()
+        )
+    }
+
+    companion object {
+        const val AUTHENTICATORS =
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        fun canAuthenticate(activity: FragmentActivity): Boolean =
+            BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+}

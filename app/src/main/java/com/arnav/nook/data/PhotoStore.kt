@@ -1,0 +1,227 @@
+package com.arnav.nook.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.provider.MediaStore
+import android.util.LruCache
+import com.arnav.nook.crypto.MediaCrypto
+import androidx.core.content.FileProvider
+import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.kind
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * Photos on this phone. Every file here is encrypted with that photo's own key (kept only in the
+ * encrypted database), so the media folder never holds a readable picture. Decoded pictures exist
+ * only in memory while on screen.
+ */
+class PhotoStore(private val context: Context) {
+
+    class Prepared(val jpeg: ByteArray, val width: Int, val height: Int, val thumb: ByteArray)
+
+    private val dir: File get() = File(context.noBackupFilesDir, "media").also { it.mkdirs() }
+
+    private val cache = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
+
+    /**
+     * Reads a picked or captured photo and re-encodes it: at most 1600 px on the long side, JPEG.
+     * Re-encoding drops all metadata, including the location the camera may have stored.
+     */
+    suspend fun prepare(uri: Uri): Prepared = withContext(Dispatchers.IO) {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val w = info.size.width
+            val h = info.size.height
+            val scale = MAX_EDGE.toFloat() / max(w, h)
+            if (scale < 1f) {
+                decoder.setTargetSize((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
+            }
+        }
+        encode(bitmap)
+    }
+
+    /** Same as [prepare], for a photo taken with Nook's own camera (it never touched a file). */
+    suspend fun prepare(photo: Bitmap): Prepared = withContext(Dispatchers.Default) {
+        val scale = MAX_EDGE.toFloat() / max(photo.width, photo.height)
+        val sized = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                photo,
+                (photo.width * scale).roundToInt().coerceAtLeast(1),
+                (photo.height * scale).roundToInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            photo
+        }
+        val result = encode(sized)
+        if (sized !== photo) sized.recycle()
+        result
+    }
+
+    private fun encode(bitmap: Bitmap): Prepared {
+        val jpeg = ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            out.toByteArray()
+        }
+        val tScale = THUMB_EDGE.toFloat() / max(bitmap.width, bitmap.height)
+        val small = Bitmap.createScaledBitmap(
+            bitmap,
+            (bitmap.width * tScale).roundToInt().coerceAtLeast(1),
+            (bitmap.height * tScale).roundToInt().coerceAtLeast(1),
+            true,
+        )
+        val thumb = ByteArrayOutputStream().use { out ->
+            small.compress(Bitmap.CompressFormat.JPEG, 40, out)
+            out.toByteArray()
+        }
+        val result = Prepared(jpeg, bitmap.width, bitmap.height, thumb)
+        small.recycle()
+        return result
+    }
+
+    fun newFileName(): String = java.util.UUID.randomUUID().toString() + ".bin"
+
+    /** Writes an already-encrypted file. */
+    suspend fun write(name: String, sealed: ByteArray) = withContext(Dispatchers.IO) {
+        val tmp = File(dir, "$name.tmp")
+        tmp.writeBytes(sealed)
+        tmp.renameTo(File(dir, name))
+    }
+
+    suspend fun readSealed(name: String): ByteArray? = withContext(Dispatchers.IO) {
+        val f = File(dir, name)
+        if (f.exists()) f.readBytes() else null
+    }
+
+    fun delete(name: String?) {
+        if (name == null) return
+        File(dir, name).delete()
+        cache.evictAll()
+    }
+
+    fun deleteAll() {
+        dir.listFiles()?.forEach { it.delete() }
+        cache.evictAll()
+    }
+
+    /** The photo decoded for display. [full] gives the whole 1600 px image, else a lighter one for the chat list. */
+    suspend fun bitmap(m: MessageEntity, full: Boolean): Bitmap? {
+        val cacheKey = m.id + if (full) ":f" else ":s"
+        cache.get(cacheKey)?.let { return it }
+        val jpeg = jpeg(m) ?: return null
+        val bmp = withContext(Dispatchers.Default) {
+            val opts = BitmapFactory.Options().apply { inSampleSize = if (full) 1 else 2 }
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts)
+        } ?: return null
+        // View-once photos are never kept in the cache.
+        if (!m.viewOnce) cache.put(cacheKey, bmp)
+        return bmp
+    }
+
+    fun thumbBitmap(bytes: ByteArray?): Bitmap? =
+        bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+
+    private suspend fun jpeg(m: MessageEntity): ByteArray? {
+        val file = m.mediaFile ?: return null
+        val key = m.mediaKey ?: return null
+        val sealed = readSealed(file) ?: return null
+        return withContext(Dispatchers.Default) { MediaCrypto.open(key, sealed) }
+    }
+
+    /** The decrypted bytes of any media, in memory only. */
+    suspend fun plainBytes(m: MessageEntity): ByteArray? = jpeg(m)
+
+    suspend fun saveToGallery(m: MessageEntity): Boolean = saveToPhone(m)
+
+    /**
+     * Saves a readable copy outside Nook: photos to Pictures/Nook, videos to Movies/Nook, voice
+     * notes and files to Download/Nook. Not allowed for view-once media. That copy is not encrypted.
+     */
+    suspend fun saveToPhone(m: MessageEntity): Boolean {
+        if (m.viewOnce) return false
+        val bytes = jpeg(m) ?: return false
+        return withContext(Dispatchers.IO) {
+            try {
+                val resolver = context.contentResolver
+                val (collection, folder) = when (m.kind) {
+                    MessageEntity.KIND_PHOTO -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures/Nook"
+                    MessageEntity.KIND_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Movies/Nook"
+                    else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to "Download/Nook"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName(m))
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(m))
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(collection, values) ?: return@withContext false
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+    }
+
+    /**
+     * Puts a short-lived readable copy in Nook's private cache and returns a link another app can
+     * open (to view a file, or to share). Copies are cleared the next time Nook starts.
+     */
+    suspend fun openableUri(m: MessageEntity): Uri? {
+        if (m.viewOnce) return null
+        val bytes = jpeg(m) ?: return null
+        return withContext(Dispatchers.IO) {
+            val dir = File(context.cacheDir, "open").also { it.mkdirs() }
+            val out = File(dir, displayName(m))
+            out.writeBytes(bytes)
+            FileProvider.getUriForFile(context, "${context.packageName}.files", out)
+        }
+    }
+
+    /** Removes readable copies made for other apps (called when Nook starts). */
+    fun clearOpenCopies() {
+        File(context.cacheDir, "open").listFiles()?.forEach { it.delete() }
+        File(context.cacheDir, "work").listFiles()?.forEach { it.delete() }
+    }
+
+    /** Private scratch folder for recording and video processing; wiped on start. */
+    fun workFile(name: String): File = File(context.cacheDir, "work").also { it.mkdirs() }.let { File(it, name) }
+
+    fun mimeOf(m: MessageEntity): String = m.mediaMime ?: when (m.kind) {
+        MessageEntity.KIND_PHOTO -> "image/jpeg"
+        MessageEntity.KIND_VIDEO -> "video/mp4"
+        MessageEntity.KIND_VOICE -> "audio/mp4"
+        else -> "application/octet-stream"
+    }
+
+    private fun displayName(m: MessageEntity): String {
+        m.mediaName?.let { return it }
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(m.sentAt))
+        return when (m.kind) {
+            MessageEntity.KIND_PHOTO -> "Nook_$stamp.jpg"
+            MessageEntity.KIND_VIDEO -> "Nook_$stamp.mp4"
+            MessageEntity.KIND_VOICE -> "Nook_voice_$stamp.m4a"
+            else -> "Nook_$stamp.bin"
+        }
+    }
+
+    companion object {
+        private const val MAX_EDGE = 1600
+        private const val THUMB_EDGE = 24
+    }
+}

@@ -1,0 +1,133 @@
+package com.arnav.nook.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface IdentityDao {
+    @Query("SELECT * FROM identity WHERE id = 0")
+    suspend fun get(): IdentityEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(identity: IdentityEntity)
+}
+
+@Dao
+interface PeerDao {
+    @Query("SELECT * FROM peer WHERE id = 0")
+    suspend fun get(): PeerEntity?
+
+    @Query("SELECT * FROM peer WHERE id = 0")
+    fun observe(): Flow<PeerEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(peer: PeerEntity)
+
+    @Query("UPDATE peer SET lastRelayId = :relayId WHERE id = 0")
+    suspend fun setLastRelayId(relayId: String)
+
+    @Query("UPDATE peer SET name = :name WHERE id = 0")
+    suspend fun rename(name: String)
+
+    @Query("UPDATE peer SET disappearSeconds = :seconds WHERE id = 0")
+    suspend fun setDisappear(seconds: Long)
+}
+
+@Dao
+interface MessageDao {
+    /** The chat: everything except messages still waiting for their scheduled time. */
+    @Query("SELECT * FROM messages WHERE status != ${MessageEntity.SCHEDULED} ORDER BY localAt ASC, seq ASC")
+    fun observeChat(): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE status = ${MessageEntity.SCHEDULED} ORDER BY scheduledAt ASC")
+    fun observeScheduled(): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE starred = 1 AND deleted = 0 ORDER BY localAt DESC")
+    fun observeStarred(): Flow<List<MessageEntity>>
+
+    @Query(
+        "SELECT * FROM messages WHERE deleted = 0 AND system = 0 AND status != ${MessageEntity.SCHEDULED} " +
+            "AND body LIKE '%' || :query || '%' ESCAPE '\\' ORDER BY localAt DESC LIMIT 200"
+    )
+    suspend fun search(query: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE status != ${MessageEntity.SCHEDULED} ORDER BY localAt ASC, seq ASC")
+    suspend fun all(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE id = :id")
+    suspend fun get(id: String): MessageEntity?
+
+    /** Returns -1 when a message with the same id already exists. */
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(message: MessageEntity): Long
+
+    @Update
+    suspend fun update(message: MessageEntity)
+
+    @Query("UPDATE messages SET status = :status WHERE id = :id")
+    suspend fun setStatus(id: String, status: Int)
+
+    @Query("UPDATE messages SET status = ${MessageEntity.SENT}, postedAt = :now WHERE id = :id AND status = ${MessageEntity.PENDING}")
+    suspend fun markPosted(id: String, now: Long)
+
+    @Query("UPDATE messages SET status = ${MessageEntity.SEEN}, seenAt = :now WHERE outgoing = 1 AND status = ${MessageEntity.SENT} AND sentAt <= :upTo")
+    suspend fun markSeenUpTo(upTo: Long, now: Long)
+
+    @Query("SELECT MAX(sentAt) FROM messages WHERE outgoing = 0 AND status = ${MessageEntity.UNREAD}")
+    suspend fun newestUnreadSentAt(): Long?
+
+    @Query("UPDATE messages SET status = ${MessageEntity.READ}, readAt = :now WHERE outgoing = 0 AND status = ${MessageEntity.UNREAD}")
+    suspend fun markAllRead(now: Long)
+
+    @Query("SELECT COUNT(*) FROM messages WHERE outgoing = 0 AND status = ${MessageEntity.UNREAD}")
+    suspend fun unreadCount(): Int
+
+    @Query("SELECT * FROM messages WHERE outgoing = 0 AND status = ${MessageEntity.UNREAD} AND deleted = 0 ORDER BY localAt ASC")
+    suspend fun unreadMessages(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE status = ${MessageEntity.SCHEDULED} AND scheduledAt <= :now ORDER BY scheduledAt ASC")
+    suspend fun dueScheduled(now: Long): List<MessageEntity>
+
+    @Query("SELECT MIN(scheduledAt) FROM messages WHERE status = ${MessageEntity.SCHEDULED}")
+    suspend fun nextScheduledAt(): Long?
+
+    @Query("SELECT * FROM messages WHERE (isPhoto = 1 OR mediaKind != 0) AND outgoing = 1 AND mediaState = ${MessageEntity.MEDIA_UPLOADING} ORDER BY seq ASC")
+    suspend fun pendingUploads(): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE (isPhoto = 1 OR mediaKind != 0) AND outgoing = 0 AND mediaState = ${MessageEntity.MEDIA_DOWNLOADING} ORDER BY seq ASC")
+    suspend fun pendingDownloads(): List<MessageEntity>
+
+    @Query("SELECT mediaFile FROM messages WHERE expireAt IS NOT NULL AND expireAt <= :now AND mediaFile IS NOT NULL")
+    suspend fun expiredMediaFiles(now: Long): List<String>
+
+    @Query("SELECT mediaFile FROM messages WHERE mediaFile IS NOT NULL")
+    suspend fun allMediaFiles(): List<String>
+
+    @Query("DELETE FROM messages WHERE id = :id")
+    suspend fun delete(id: String)
+
+    @Query("DELETE FROM messages WHERE expireAt IS NOT NULL AND expireAt <= :now")
+    suspend fun deleteExpired(now: Long): Int
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface OutboxDao {
+    @Insert
+    suspend fun add(item: OutboxEntity): Long
+
+    @Query("SELECT * FROM outbox ORDER BY seq ASC LIMIT 1")
+    suspend fun first(): OutboxEntity?
+
+    @Query("SELECT COUNT(*) FROM outbox")
+    suspend fun count(): Int
+
+    @Query("DELETE FROM outbox WHERE seq = :seq")
+    suspend fun remove(seq: Long)
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nook_bg">#FF14120F</color>
+    <color name="nook_icon_bg">#FF1E1A16</color>
+    <color name="nook_accent">#FFE0A458</color>
+</resources>
