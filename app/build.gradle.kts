@@ -32,7 +32,16 @@ android {
     }
 
     signingConfigs {
-        if (releaseSigning.getProperty("storeFile") != null) {
+        // On GitHub Actions the key comes from the repo's secrets instead (see .github/workflows/release.yml).
+        val ciKeystore = System.getenv("NOOK_KEYSTORE_FILE")
+        if (!ciKeystore.isNullOrBlank()) {
+            create("release") {
+                storeFile = file(ciKeystore)
+                storePassword = System.getenv("NOOK_STORE_PASSWORD")
+                keyAlias = System.getenv("NOOK_KEY_ALIAS")
+                keyPassword = System.getenv("NOOK_KEY_PASSWORD")
+            }
+        } else if (releaseSigning.getProperty("storeFile") != null) {
             create("release") {
                 storeFile = file(releaseSigning.getProperty("storeFile"))
                 storePassword = releaseSigning.getProperty("storePassword")

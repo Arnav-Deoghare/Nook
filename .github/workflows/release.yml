@@ -1,0 +1,122 @@
+# Builds and tests Nook on every push and pull request. Pushing a version tag (v1.0.2, or
+# v1.0.2-alpha.1 for a pre-release) also signs the APK and publishes it as a GitHub Release,
+# which Nook's in-app updater picks up.
+#
+# Signing secrets (repo Settings > Secrets and variables > Actions):
+#   NOOK_KEYSTORE_BASE64  the release keystore (.jks), base64-encoded
+#   NOOK_STORE_PASSWORD   the keystore password
+#   NOOK_KEY_ALIAS        the key alias
+#   NOOK_KEY_PASSWORD     the key password
+# Only the release job (tag pushes) can read them; pull requests from forks never can.
+
+name: Build and release
+
+on:
+  push:
+    branches: [develop, main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build and test
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Unit tests and debug build
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace
+
+  release:
+    name: Signed release
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Check the tag matches versionName
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          name=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)
+          if [ "$tag" != "$name" ]; then
+            echo "::error::Tag v$tag does not match versionName \"$name\" in app/build.gradle.kts"
+            exit 1
+          fi
+          echo "version=$name" >> "$GITHUB_OUTPUT"
+          case "$name" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+      - name: Unpack the signing key
+        env:
+          NOOK_KEYSTORE_BASE64: ${{ secrets.NOOK_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$NOOK_KEYSTORE_BASE64" ]; then
+            echo "::error::Secret NOOK_KEYSTORE_BASE64 is not set"
+            exit 1
+          fi
+          umask 077
+          echo "$NOOK_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/nook-release.jks"
+          echo "NOOK_KEYSTORE_FILE=$RUNNER_TEMP/nook-release.jks" >> "$GITHUB_ENV"
+
+      - name: Unit tests and signed release build
+        env:
+          NOOK_STORE_PASSWORD: ${{ secrets.NOOK_STORE_PASSWORD }}
+          NOOK_KEY_ALIAS: ${{ secrets.NOOK_KEY_ALIAS }}
+          NOOK_KEY_PASSWORD: ${{ secrets.NOOK_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleRelease --no-daemon --stacktrace
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nook-release.jks"
+
+      - name: Check the signature and name the APK
+        id: apk
+        run: |
+          src=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$src" ]; then
+            echo "::error::No signed APK was built (is the signing key set up?)"
+            exit 1
+          fi
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          "$apksigner" verify --print-certs "$src" | grep "SHA-256"
+          out="nook-${{ steps.version.outputs.version }}.apk"
+          cp "$src" "$out"
+          sha256sum "$out" | cut -d' ' -f1 > "$out.sha256.txt"
+          echo "SHA-256: $(cat "$out.sha256.txt")"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=""
+          if [ "${{ steps.version.outputs.prerelease }}" = "true" ]; then flags="--prerelease"; fi
+          gh release create "$GITHUB_REF_NAME" \
+            "${{ steps.apk.outputs.file }}" "${{ steps.apk.outputs.file }}.sha256.txt" \
+            --title "Nook ${{ steps.version.outputs.version }}" \
+            --generate-notes $flags
