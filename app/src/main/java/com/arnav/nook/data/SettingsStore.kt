@@ -13,6 +13,8 @@ class SettingsStore(context: Context) {
 
     private fun bool(key: String, default: Boolean) = MutableStateFlow(prefs.getBoolean(key, default))
     private fun str(key: String, default: String) = MutableStateFlow(prefs.getString(key, default) ?: default)
+    private fun int(key: String, default: Int) = MutableStateFlow(prefs.getInt(key, default))
+    private fun long(key: String, default: Long) = MutableStateFlow(prefs.getLong(key, default))
 
     private val _dark = bool(DARK, true)
     private val _appLock = bool(APP_LOCK, false)
@@ -24,6 +26,17 @@ class SettingsStore(context: Context) {
     private val _relayToken = str(RELAY_TOKEN, "")
     private val _askedBattery = bool(ASKED_BATTERY, false)
     private val _introSeen = bool(INTRO_SEEN, false)
+    private val _accent = int(ACCENT, 0)
+    private val _wallpaper = int(WALLPAPER, 0)
+    private val _bubbleStyle = int(BUBBLE_STYLE, 0)
+    private val _tone = str(TONE, "")
+    private val _toneVersion = int(TONE_VERSION, 0)
+    private val _muteUntil = long(MUTE_UNTIL, 0L)
+    private val _quietHours = bool(QUIET_HOURS, false)
+    private val _quietStart = int(QUIET_START, 22 * 60)
+    private val _quietEnd = int(QUIET_END, 7 * 60)
+    private val _lastUpdateCheck = long(LAST_UPDATE_CHECK, 0L)
+    private val _keyChangeUnchecked = bool(KEY_CHANGE_UNCHECKED, false)
 
     val dark: StateFlow<Boolean> = _dark
     val appLock: StateFlow<Boolean> = _appLock
@@ -37,6 +50,26 @@ class SettingsStore(context: Context) {
     val askedBattery: StateFlow<Boolean> = _askedBattery
     val introSeen: StateFlow<Boolean> = _introSeen
 
+    /** Index into the accent colour presets in the theme; 0 is Nook's amber. */
+    val accent: StateFlow<Int> = _accent
+    /** Chat background: 0 plain, 1..n a built-in one drawn in code, [WALLPAPER_PHOTO] your own photo. */
+    val wallpaper: StateFlow<Int> = _wallpaper
+    /** 0 rounded (default), 1 tailed. */
+    val bubbleStyle: StateFlow<Int> = _bubbleStyle
+    /** Notification sound: "" the phone's default, [TONE_SILENT] none, otherwise a sound's URI. */
+    val tone: StateFlow<String> = _tone
+    /** Bumped each time the sound changes, because Android fixes a channel's sound once it exists. */
+    val toneVersion: StateFlow<Int> = _toneVersion
+    /** Notifications are silent until this time (epoch millis). [MUTE_ALWAYS] means until turned off. */
+    val muteUntil: StateFlow<Long> = _muteUntil
+    val quietHours: StateFlow<Boolean> = _quietHours
+    /** Minutes after midnight. */
+    val quietStart: StateFlow<Int> = _quietStart
+    val quietEnd: StateFlow<Int> = _quietEnd
+    val lastUpdateCheck: StateFlow<Long> = _lastUpdateCheck
+    /** Their key changed when pairing again and nobody has confirmed comparing the new safety code yet. */
+    val keyChangeUnchecked: StateFlow<Boolean> = _keyChangeUnchecked
+
     fun setDark(v: Boolean) { _dark.value = v; prefs.edit().putBoolean(DARK, v).apply() }
     fun setAppLock(v: Boolean) { _appLock.value = v; prefs.edit().putBoolean(APP_LOCK, v).apply() }
     fun setBlockScreenshots(v: Boolean) { _blockScreenshots.value = v; prefs.edit().putBoolean(BLOCK_SCREENSHOTS, v).apply() }
@@ -45,6 +78,38 @@ class SettingsStore(context: Context) {
     fun setTypingIndicator(v: Boolean) { _typingIndicator.value = v; prefs.edit().putBoolean(TYPING_INDICATOR, v).apply() }
     fun setIntroSeen(v: Boolean) { _introSeen.value = v; prefs.edit().putBoolean(INTRO_SEEN, v).apply() }
     fun setAskedBattery(v: Boolean) { _askedBattery.value = v; prefs.edit().putBoolean(ASKED_BATTERY, v).apply() }
+
+    fun setAccent(v: Int) { _accent.value = v; prefs.edit().putInt(ACCENT, v).apply() }
+    fun setWallpaper(v: Int) { _wallpaper.value = v; prefs.edit().putInt(WALLPAPER, v).apply() }
+    fun setBubbleStyle(v: Int) { _bubbleStyle.value = v; prefs.edit().putInt(BUBBLE_STYLE, v).apply() }
+    fun setMuteUntil(v: Long) { _muteUntil.value = v; prefs.edit().putLong(MUTE_UNTIL, v).apply() }
+    fun setQuietHours(v: Boolean) { _quietHours.value = v; prefs.edit().putBoolean(QUIET_HOURS, v).apply() }
+    fun setQuietStart(v: Int) { _quietStart.value = v; prefs.edit().putInt(QUIET_START, v).apply() }
+    fun setQuietEnd(v: Int) { _quietEnd.value = v; prefs.edit().putInt(QUIET_END, v).apply() }
+    fun setKeyChangeUnchecked(v: Boolean) { _keyChangeUnchecked.value = v; prefs.edit().putBoolean(KEY_CHANGE_UNCHECKED, v).apply() }
+    fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
+
+    fun setTone(v: String) {
+        val next = _toneVersion.value + 1
+        _tone.value = v
+        _toneVersion.value = next
+        prefs.edit().putString(TONE, v).putInt(TONE_VERSION, next).apply()
+    }
+
+    /** True while message notifications should make no sound: muted, or inside quiet hours. */
+    fun isQuietNow(now: Long = System.currentTimeMillis()): Boolean {
+        if (_muteUntil.value > now) return true
+        if (!_quietHours.value) return false
+        val c = java.util.Calendar.getInstance().apply { timeInMillis = now }
+        val minute = c.get(java.util.Calendar.HOUR_OF_DAY) * 60 + c.get(java.util.Calendar.MINUTE)
+        val start = _quietStart.value
+        val end = _quietEnd.value
+        return when {
+            start == end -> false
+            start < end -> minute in start until end
+            else -> minute >= start || minute < end // crosses midnight, e.g. 22:00 to 07:00
+        }
+    }
 
     fun setRelay(url: String, token: String) {
         val clean = url.trim().trimEnd('/').ifBlank { DEFAULT_RELAY }
@@ -57,8 +122,53 @@ class SettingsStore(context: Context) {
         prefs.edit().clear().commit()
     }
 
+    /** Settings for a backup, with their types. Things that belong to this phone only are left out. */
+    fun backupJson(): String {
+        val out = org.json.JSONObject()
+        for ((k, v) in prefs.all) {
+            if (k in PHONE_ONLY) continue
+            val type = when (v) {
+                is Boolean -> "b"
+                is Int -> "i"
+                is Long -> "l"
+                is String -> "s"
+                else -> continue
+            }
+            out.put(k, org.json.JSONObject().put("t", type).put("v", v))
+        }
+        return out.toString()
+    }
+
+    /** Replaces every setting with the backup's. Takes effect when Nook restarts. */
+    fun restoreJson(json: String) {
+        val src = org.json.JSONObject(json)
+        val e = prefs.edit().clear()
+        for (k in src.keys()) {
+            if (k in PHONE_ONLY) continue
+            val item = src.optJSONObject(k) ?: continue
+            when (item.optString("t")) {
+                "b" -> e.putBoolean(k, item.getBoolean("v"))
+                "i" -> e.putInt(k, item.getInt("v"))
+                "l" -> e.putLong(k, item.getLong("v"))
+                "s" -> e.putString(k, item.getString("v"))
+            }
+        }
+        e.putBoolean(RESTORE_PENDING, true)
+        e.commit()
+    }
+
+    /** True once, on the first start after a restore. */
+    fun takeRestorePending(): Boolean {
+        if (!prefs.getBoolean(RESTORE_PENDING, false)) return false
+        prefs.edit().remove(RESTORE_PENDING).commit()
+        return true
+    }
+
     companion object {
         const val DEFAULT_RELAY = "https://ntfy.sh"
+        const val WALLPAPER_PHOTO = 99
+        const val TONE_SILENT = "silent"
+        const val MUTE_ALWAYS = Long.MAX_VALUE
         private const val DARK = "dark"
         private const val APP_LOCK = "app_lock"
         private const val BLOCK_SCREENSHOTS = "block_screenshots"
@@ -69,5 +179,18 @@ class SettingsStore(context: Context) {
         private const val RELAY_TOKEN = "relay_token"
         private const val ASKED_BATTERY = "asked_battery"
         private const val INTRO_SEEN = "intro_seen"
+        private const val ACCENT = "accent"
+        private const val WALLPAPER = "wallpaper"
+        private const val BUBBLE_STYLE = "bubble_style"
+        private const val TONE = "tone"
+        private const val TONE_VERSION = "tone_version"
+        private const val MUTE_UNTIL = "mute_until"
+        private const val QUIET_HOURS = "quiet_hours"
+        private const val QUIET_START = "quiet_start"
+        private const val QUIET_END = "quiet_end"
+        private const val LAST_UPDATE_CHECK = "last_update_check"
+        private const val RESTORE_PENDING = "restore_pending"
+        private const val KEY_CHANGE_UNCHECKED = "key_change_unchecked"
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING)
     }
 }

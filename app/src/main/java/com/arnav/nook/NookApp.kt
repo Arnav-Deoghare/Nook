@@ -1,6 +1,6 @@
 package com.arnav.nook
 
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.SizeTransform
@@ -14,16 +14,21 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import com.arnav.nook.chat.ChatScreen
 import com.arnav.nook.chat.SearchScreen
 import com.arnav.nook.chat.StarredScreen
@@ -32,7 +37,9 @@ import com.arnav.nook.pairing.IntroScreen
 import com.arnav.nook.pairing.PairingScreen
 import com.arnav.nook.settings.MyCodeScreen
 import com.arnav.nook.settings.SettingsScreen
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
+import kotlin.coroutines.cancellation.CancellationException
 
 private enum class Screen { Chat, Settings, MyCode, Search, Starred }
 
@@ -51,6 +58,7 @@ fun NookApp() {
     val container = context.appContainer
     val loaded by remember { container.chat.peer.map { Loaded(it) } }.collectAsState(initial = null)
     val introSeen by container.settings.introSeen.collectAsState()
+    val repairing by container.repairing.collectAsState()
 
     val state = loaded
     if (state == null) {
@@ -59,14 +67,24 @@ fun NookApp() {
     }
     // 0 = welcome, 1 = pairing, 2 = paired. Cross-fade between them.
     val stage = when {
-        state.peer != null -> 2
+        state.peer != null && !repairing -> 2
         !introSeen -> 0
         else -> 1
     }
     Crossfade(targetState = stage, animationSpec = tween(350), label = "stage") { st ->
         when (st) {
             0 -> IntroScreen(onDone = { container.settings.setIntroSeen(true) })
-            1 -> PairingScreen(onPaired = { container.startRelayIfPaired(context) })
+            1 -> PairingScreen(
+                onPaired = {
+                    if (container.repairing.value) {
+                        // New topics and keys: restart the receiver so it listens on the new inbox.
+                        com.arnav.nook.transport.RelayService.stop(context)
+                        container.repairing.value = false
+                    }
+                    container.startRelayIfPaired(context)
+                },
+                onCancel = if (repairing) ({ container.repairing.value = false }) else null,
+            )
             else -> state.peer?.let { Paired(it) } ?: Box(Modifier.fillMaxSize())
         }
     }
@@ -77,7 +95,24 @@ private fun Paired(peer: PeerEntity) {
     var screen by rememberSaveable { mutableStateOf(Screen.Chat) }
     var jumpTo by rememberSaveable { mutableStateOf<String?>(null) }
 
-    BackHandler(enabled = screen != Screen.Chat) { screen = Screen.Chat }
+    // Predictive back: while you swipe back, the screen shrinks a little to preview going to the chat.
+    var backProgress by remember { mutableFloatStateOf(0f) }
+    PredictiveBackHandler(enabled = screen != Screen.Chat) { events ->
+        try {
+            events.collect { backProgress = it.progress }
+            screen = Screen.Chat
+        } catch (e: CancellationException) {
+            backProgress = 0f
+            throw e
+        }
+    }
+    // Keep the shrink while the old screen slides away, then reset.
+    LaunchedEffect(screen) {
+        if (screen == Screen.Chat && backProgress > 0f) {
+            delay(400)
+            backProgress = 0f
+        }
+    }
 
     val openInChat: (String) -> Unit = { id ->
         jumpTo = id
@@ -97,6 +132,20 @@ private fun Paired(peer: PeerEntity) {
         },
         label = "screen",
     ) { target ->
+        val backPreview = if (target != Screen.Chat) {
+            Modifier.graphicsLayer {
+                val p = backProgress
+                val s = 1f - 0.08f * p
+                scaleX = s
+                scaleY = s
+                translationX = 24.dp.toPx() * p
+                shape = RoundedCornerShape((28 * p).dp)
+                clip = p > 0f
+            }
+        } else {
+            Modifier
+        }
+        Box(backPreview) {
         when (target) {
             Screen.Chat -> ChatScreen(
                 peer = peer,
@@ -115,6 +164,7 @@ private fun Paired(peer: PeerEntity) {
             Screen.MyCode -> MyCodeScreen(onBack = { screen = Screen.Chat })
             Screen.Search -> SearchScreen(peerName = peer.name, onBack = { screen = Screen.Chat }, onOpen = openInChat)
             Screen.Starred -> StarredScreen(peerName = peer.name, onBack = { screen = Screen.Chat }, onOpen = openInChat)
+        }
         }
     }
 }

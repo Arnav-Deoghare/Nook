@@ -274,7 +274,7 @@ fun ReactionStrip(current: String?, onPick: (String) -> Unit) {
                             fontSize = 26.sp,
                             modifier = Modifier
                                 .background(if (chosen) MaterialTheme.colorScheme.primaryContainer else Color.Transparent, CircleShape)
-                                .clickable { onPick(e) }
+                                .clickable(onClickLabel = "React with $e") { onPick(e) }
                                 .padding(6.dp),
                         )
                     }

@@ -128,6 +128,9 @@ interface OutboxDao {
     @Query("SELECT COUNT(*) FROM outbox")
     suspend fun count(): Int
 
+    @Query("DELETE FROM outbox")
+    suspend fun clear()
+
     @Query("DELETE FROM outbox WHERE seq = :seq")
     suspend fun remove(seq: Long)
 }

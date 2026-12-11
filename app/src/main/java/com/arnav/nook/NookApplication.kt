@@ -2,7 +2,10 @@ package com.arnav.nook
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
 import android.util.Log
+import androidx.room.withTransaction
+import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.crypto.KeyVault
 import com.arnav.nook.data.ChatRepository
 import com.arnav.nook.data.PhotoStore
@@ -15,6 +18,7 @@ import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.NtfyClient
 import com.arnav.nook.transport.RelayService
 import com.arnav.nook.transport.ScheduleReceiver
+import com.arnav.nook.transport.Updater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,7 +27,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 class NookApplication : Application() {
     lateinit var container: AppContainer
@@ -51,6 +64,13 @@ class AppContainer(private val app: Application) {
     val voicePlayer by lazy { VoicePlayer(app) }
     val videoPrep = VideoPrep(app, photos)
     val relay = NtfyClient(settings)
+    val updater = Updater(app, settings)
+
+    /** True while "Pair again" is showing the pairing screen over an existing chat. */
+    val repairing = MutableStateFlow(false)
+
+    /** True while a backup is being written, so Settings can show it. */
+    val backupRunning = MutableStateFlow(false)
 
     /** State of the receiving connection, updated by [RelayService]. */
     val connection = MutableStateFlow(Connection.OFFLINE)
@@ -64,6 +84,9 @@ class AppContainer(private val app: Application) {
     /** Forces screenshot blocking on, e.g. while a view-once photo is open. */
     val forceSecure = MutableStateFlow(false)
 
+    /** Your own photo as the chat background, when that's the chosen wallpaper. */
+    val wallpaperPhoto = MutableStateFlow<Bitmap?>(null)
+
     /** Until when to show "typing…" for the other person (epoch millis). */
     val peerTypingUntil = MutableStateFlow(0L)
 
@@ -75,11 +98,13 @@ class AppContainer(private val app: Application) {
     @Volatile private var lastTypingSent = 0L
 
     init {
-        Notifications.createChannels(app)
+        Notifications.createChannels(app, settings)
         appScope.launch {
             try {
+                if (settings.takeRestorePending()) chat.afterRestore()
                 chat.identity()
                 photos.clearOpenCopies()
+                loadWallpaperPhoto()
                 chat.deleteExpired()
                 runScheduled()
             } catch (e: Exception) {
@@ -102,6 +127,10 @@ class AppContainer(private val app: Application) {
                 }
             }
         }
+    }
+
+    suspend fun loadWallpaperPhoto() {
+        wallpaperPhoto.value = if (settings.wallpaper.value == SettingsStore.WALLPAPER_PHOTO) photos.wallpaper() else null
     }
 
     fun kickOutbox() {
@@ -213,6 +242,136 @@ class AppContainer(private val app: Application) {
         }
     }
 
+    // ---------------------------------------------------------------- backup and restore
+
+    /**
+     * Writes everything (messages, keys, media, settings) into one file sealed with [passphrase].
+     *
+     * Inside the encryption it is a zip: manifest.json, db.key (the database passphrase),
+     * nook.db and nook.db-wal (the SQLCipher files as they are, still encrypted with db.key),
+     * settings.json, wallpaper.jpg and media/<file> (already sealed, copied as they are).
+     */
+    suspend fun backup(out: OutputStream, passphrase: CharArray) = withContext(Dispatchers.IO) {
+        backupRunning.value = true
+        val work = File(app.cacheDir, "backup").apply { deleteRecursively(); mkdirs() }
+        try {
+            val dbVersion = copyDatabase(work)
+            ZipOutputStream(BackupCrypto.sealing(out, passphrase)).use { zip ->
+                // Media is already encrypted and won't shrink, so spend as little time as possible on it.
+                zip.setLevel(Deflater.BEST_SPEED)
+                fun putBytes(name: String, bytes: ByteArray) {
+                    zip.putNextEntry(ZipEntry(name))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
+                fun putFile(name: String, file: File) {
+                    zip.putNextEntry(ZipEntry(name))
+                    file.inputStream().use { it.copyTo(zip, 64 * 1024) }
+                    zip.closeEntry()
+                }
+                val manifest = JSONObject()
+                    .put("format", BACKUP_FORMAT)
+                    .put("db", dbVersion)
+                    .put("app", BuildConfig.VERSION_NAME)
+                    .put("created", System.currentTimeMillis())
+                putBytes("manifest.json", manifest.toString().toByteArray())
+                putBytes("db.key", KeyVault.databasePassphrase(app))
+                putFile("nook.db", File(work, "nook.db"))
+                File(work, "nook.db-wal").takeIf { it.exists() }?.let { putFile("nook.db-wal", it) }
+                putBytes("settings.json", settings.backupJson().toByteArray())
+                photos.wallpaperPath.takeIf { it.exists() }?.let { putFile("wallpaper.jpg", it) }
+                photos.mediaDir.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                    ?.forEach { putFile("media/" + it.name, it) }
+            }
+        } finally {
+            work.deleteRecursively()
+            backupRunning.value = false
+        }
+    }
+
+    /**
+     * Copies the database files into [dir] while holding the database's write lock. Nothing can
+     * write or checkpoint meanwhile, so the main file plus its write-ahead log are one consistent
+     * snapshot. Returns the schema version.
+     */
+    private suspend fun copyDatabase(dir: File): Int = database.withTransaction {
+        val main = app.getDatabasePath(NookDatabase.NAME)
+        main.copyTo(File(dir, "nook.db"), overwrite = true)
+        File(main.path + "-wal").takeIf { it.exists() }?.copyTo(File(dir, "nook.db-wal"), overwrite = true)
+        database.openHelper.writableDatabase.version
+    }
+
+    /**
+     * Restores a backup on a phone that isn't paired yet. Everything is unpacked and checked
+     * first; only then is this install's database swapped out. Nook must restart afterwards.
+     * Throws [BackupCrypto.WrongPassphraseException], [BackupCrypto.DamagedException] or
+     * IllegalStateException with a message meant for the person.
+     */
+    suspend fun restore(input: InputStream, passphrase: CharArray) = withContext(Dispatchers.IO) {
+        check(chat.currentPeer() == null) { "This phone is already paired. Restore only works on a fresh install." }
+        val work = File(app.cacheDir, "restore").apply { deleteRecursively(); mkdirs() }
+        val mediaWork = File(work, "media").apply { mkdirs() }
+        try {
+            var manifest: JSONObject? = null
+            var dbKey: ByteArray? = null
+            var settingsJson: String? = null
+            val safeName = Regex("[A-Za-z0-9._-]+")
+            val opened = BackupCrypto.opening(input, passphrase)
+            ZipInputStream(opened).use { zip ->
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    val name = entry.name
+                    when {
+                        name == "manifest.json" -> manifest = JSONObject(zip.readBytes().decodeToString())
+                        name == "db.key" -> dbKey = zip.readBytes()
+                        name == "settings.json" -> settingsJson = zip.readBytes().decodeToString()
+                        name == "nook.db" -> File(work, "nook.db").outputStream().use { zip.copyTo(it, 64 * 1024) }
+                        name == "nook.db-wal" -> File(work, "nook.db-wal").outputStream().use { zip.copyTo(it, 64 * 1024) }
+                        name == "wallpaper.jpg" -> File(work, "wallpaper.jpg").outputStream().use { zip.copyTo(it) }
+                        name.startsWith("media/") && name.removePrefix("media/").matches(safeName) ->
+                            File(mediaWork, name.removePrefix("media/")).outputStream().use { zip.copyTo(it, 64 * 1024) }
+                    }
+                    zip.closeEntry()
+                }
+                // Read to the very end so a file that was cut short is noticed.
+                val sink = ByteArray(64 * 1024)
+                while (opened.read(sink) != -1) Unit
+            }
+            val m = manifest ?: throw BackupCrypto.DamagedException("no manifest")
+            check(m.optInt("format") == BACKUP_FORMAT) { "This backup was made by a newer Nook. Update Nook first." }
+            check(m.optInt("db") in 1..NookDatabase.VERSION) { "This backup was made by a newer Nook. Update Nook first." }
+            val key = dbKey?.takeIf { it.size == 32 } ?: throw BackupCrypto.DamagedException("no key")
+            val restoredDb = File(work, "nook.db").takeIf { it.length() > 0 } ?: throw BackupCrypto.DamagedException("no database")
+
+            // Point of no return: swap in the restored database, key, media and settings.
+            RelayService.stop(app)
+            ScheduleReceiver.arm(app, null)
+            try { database.close() } catch (_: Exception) {}
+            app.deleteDatabase(NookDatabase.NAME)
+            val dbFile = app.getDatabasePath(NookDatabase.NAME).also { it.parentFile?.mkdirs() }
+            moveFile(restoredDb, dbFile)
+            File(work, "nook.db-wal").takeIf { it.exists() }?.let { moveFile(it, File(dbFile.path + "-wal")) }
+            KeyVault.replacePassphrase(app, key)
+            photos.deleteAll()
+            mediaWork.listFiles()?.forEach { moveFile(it, File(photos.mediaDir, it.name)) }
+            photos.deleteWallpaper()
+            File(work, "wallpaper.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.wallpaperPath) }
+            settings.restoreJson(settingsJson ?: "{}")
+            Notifications.cancelAll(app)
+        } finally {
+            work.deleteRecursively()
+        }
+    }
+
+    private fun moveFile(from: File, to: File) {
+        to.delete()
+        if (!from.renameTo(to)) {
+            from.copyTo(to, overwrite = true)
+            from.delete()
+        }
+    }
+
     /**
      * Deletes keys, messages and settings. The database file and its Keystore key are destroyed,
      * so not even a leftover copy of the file can be opened. The app process exits afterwards.
@@ -223,11 +382,16 @@ class AppContainer(private val app: Application) {
         try { database.close() } catch (_: Exception) {}
         app.deleteDatabase(NookDatabase.NAME)
         photos.deleteAll()
+        wallpaperPhoto.value = null
         KeyVault.destroy(app)
         settings.clear()
         Notifications.cancelAll(app)
+        Notifications.removeShortcuts(app)
     }
 }
+
+/** Version of the backup file's contents; bumped only if the layout inside changes. */
+private const val BACKUP_FORMAT = 1
 
 val Context.appContainer: AppContainer
     get() = (applicationContext as NookApplication).container

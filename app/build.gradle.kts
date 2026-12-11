@@ -1,8 +1,17 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
+}
+
+// Release signing. dev.bat (option 8) creates the key and this file in C:\Users\<you>\.nook-keys,
+// outside the project so neither can be committed. Without it, release builds come out unsigned.
+val releaseSigning = Properties().apply {
+    val f = file("${System.getProperty("user.home")}/.nook-keys/signing.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -15,11 +24,29 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+
+        // GitHub repository whose Releases Nook checks for updates, as "owner/repo" (must be public).
+        // Leave empty to turn update checks off. dev.bat's release options bump versionCode and
+        // versionName (1.0.1-alpha.1, 1.0.1-alpha.2, then 1.0.1) and build the signed APK to attach.
+        buildConfigField("String", "UPDATE_REPO", "\"\"")
+    }
+
+    signingConfigs {
+        if (releaseSigning.getProperty("storeFile") != null) {
+            create("release") {
+                storeFile = file(releaseSigning.getProperty("storeFile"))
+                storePassword = releaseSigning.getProperty("storePassword")
+                keyAlias = releaseSigning.getProperty("keyAlias")
+                keyPassword = releaseSigning.getProperty("keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
+            // R8 shrinking stays off for now: nothing can break from missing keep rules.
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
@@ -34,6 +61,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

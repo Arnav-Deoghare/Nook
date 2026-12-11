@@ -3,6 +3,7 @@ package com.arnav.nook.chat
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
+import android.net.Uri
 import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
@@ -21,7 +22,15 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.content.MediaType
+import androidx.compose.foundation.content.ReceiveContentListener
+import androidx.compose.foundation.content.TransferableContent
+import androidx.compose.foundation.content.consume
+import androidx.compose.foundation.content.contentReceiver
+import androidx.compose.foundation.content.hasMediaType
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -40,8 +49,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.KeyboardActionHandler
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
@@ -50,30 +63,34 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -101,6 +118,9 @@ class VoiceUi(
     val onSendLocked: () -> Unit,
 )
 
+/** A sticker, GIF or image the keyboard handed over (Gboard stickers, GIF search, etc.). */
+class KeyboardImage(val uri: Uri, val mime: String)
+
 /**
  * The message box. When it's empty, the button is a mic (hold to record a voice note); once you
  * type, it turns into Send. Camera and attach sit inside the box on the right.
@@ -119,6 +139,8 @@ fun Composer(
     onCamera: () -> Unit,
     onPickMedia: () -> Unit,
     onPickFile: () -> Unit,
+    /** Images from the keyboard. Keep [keepAlive] referenced until they're read: it holds the read permission. */
+    onKeyboardImages: (images: List<KeyboardImage>, keepAlive: Any) -> Unit,
     voice: VoiceUi,
 ) {
     val context = LocalContext.current
@@ -175,35 +197,15 @@ fun Composer(
                 if (voice.recording) {
                     RecordingBar(voice, dragX)
                 } else {
-                    TextField(
-                        value = draft,
-                        onValueChange = { new ->
-                            // The keyboard's Enter key sends instead of starting a new line.
-                            if (isEnter(draft, new)) {
-                                if (canSend) onSend()
-                            } else {
-                                onDraft(new)
-                            }
-                        },
-                        placeholder = { Text("Message") },
-                        maxLines = 6,
-                        shape = RoundedCornerShape(26.dp),
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Sentences,
-                            imeAction = ImeAction.Send,
-                        ),
-                        keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                    MessageField(
+                        draft = draft,
+                        onDraft = onDraft,
+                        canSend = canSend,
+                        onSend = onSend,
+                        onKeyboardImages = onKeyboardImages,
                         trailingIcon = if (editing == null) {
                             { TrailingIcons(draft, canSend, context, onSchedule, onCamera, onPickMedia, onPickFile) }
                         } else null,
-                        colors = TextFieldDefaults.colors(
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                            disabledIndicatorColor = Color.Transparent,
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        ),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     )
                 }
             }
@@ -244,6 +246,109 @@ fun Composer(
             }
         }
     }
+}
+
+/**
+ * The text box. It's built on the state-based text field because only that one can take
+ * stickers and GIFs from the keyboard; the decoration keeps the usual Material look.
+ * The keyboard's Enter key sends instead of starting a new line.
+ */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun MessageField(
+    draft: String,
+    onDraft: (String) -> Unit,
+    canSend: Boolean,
+    onSend: () -> Unit,
+    onKeyboardImages: (List<KeyboardImage>, Any) -> Unit,
+    trailingIcon: (@Composable () -> Unit)?,
+) {
+    val context = LocalContext.current
+    val state = rememberTextFieldState(draft)
+    val interaction = remember { MutableInteractionSource() }
+    val latestDraft by rememberUpdatedState(draft)
+    val latestOnDraft by rememberUpdatedState(onDraft)
+    val latestCanSend by rememberUpdatedState(canSend)
+    val latestOnSend by rememberUpdatedState(onSend)
+    val latestOnImages by rememberUpdatedState(onKeyboardImages)
+
+    // The chat screen changes the draft too (cleared after sending, filled when editing).
+    LaunchedEffect(draft) {
+        if (state.text.toString() != draft) state.setTextAndPlaceCursorAtEnd(draft)
+    }
+    // Typing flows back up; a single new line break means Enter was pressed, so send instead.
+    LaunchedEffect(state) {
+        var last = state.text.toString()
+        snapshotFlow { state.text.toString() }.collect { now ->
+            if (now == last) return@collect
+            if (isEnter(last, now)) {
+                state.setTextAndPlaceCursorAtEnd(last)
+                if (latestCanSend) latestOnSend()
+                return@collect
+            }
+            last = now
+            if (now != latestDraft) latestOnDraft(now)
+        }
+    }
+
+    val receiver = remember {
+        object : ReceiveContentListener {
+            override fun onReceive(transferableContent: TransferableContent): TransferableContent? {
+                if (!transferableContent.hasMediaType(MediaType.Image)) return transferableContent
+                val picked = ArrayList<KeyboardImage>()
+                val rest = transferableContent.consume { item ->
+                    val uri = item.uri ?: return@consume false
+                    val mime = try { context.contentResolver.getType(uri) } catch (e: Exception) { null } ?: "image/png"
+                    if (mime.startsWith("image/")) {
+                        picked.add(KeyboardImage(uri, mime))
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (picked.isNotEmpty()) latestOnImages(picked, transferableContent)
+                return rest
+            }
+        }
+    }
+
+    val colors = TextFieldDefaults.colors(
+        focusedIndicatorColor = Color.Transparent,
+        unfocusedIndicatorColor = Color.Transparent,
+        disabledIndicatorColor = Color.Transparent,
+        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    )
+    BasicTextField(
+        state = state,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .contentReceiver(receiver),
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.Sentences,
+            imeAction = ImeAction.Send,
+        ),
+        onKeyboardAction = KeyboardActionHandler { if (latestCanSend) latestOnSend() },
+        lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+        interactionSource = interaction,
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+        decorator = { innerTextField ->
+            TextFieldDefaults.DecorationBox(
+                value = state.text.toString(),
+                innerTextField = innerTextField,
+                enabled = true,
+                singleLine = false,
+                visualTransformation = VisualTransformation.None,
+                interactionSource = interaction,
+                placeholder = { Text("Message") },
+                trailingIcon = trailingIcon,
+                shape = RoundedCornerShape(26.dp),
+                colors = colors,
+            )
+        },
+    )
 }
 
 @Composable

@@ -44,14 +44,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.arnav.nook.data.db.MessageEntity
@@ -105,6 +119,8 @@ fun Bubble(
     selected: Boolean,
     selectionMode: Boolean,
     actions: BubbleActions,
+    /** 0 rounded, 1 tailed (see Settings › Appearance). */
+    style: Int = 0,
 ) {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -112,28 +128,35 @@ fun Bubble(
 
     val bg = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
     val fg = if (mine) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-    // Bubbles in a run from the same person tuck their inner corners together; the last one gets the tail.
-    val big = 18.dp
-    val tucked = 6.dp
-    val shape = if (mine) {
-        RoundedCornerShape(
-            topStart = big,
-            topEnd = if (firstInGroup) big else tucked,
-            bottomStart = big,
-            bottomEnd = if (lastInGroup) 4.dp else tucked,
+    // 1 to 3 emoji on their own, or a keyboard sticker/GIF without a caption, go without a bubble.
+    val emoji = remember(m.body) { Format.emojiOnly(m.body) }
+    val bare = !m.deleted && m.replyTo == null &&
+        ((!m.hasMedia && emoji > 0) || (m.isKeyboardImage && m.body.isBlank()))
+    val tailed = style == 1
+    val tailWidth = 8.dp
+    val shape: Shape = when {
+        tailed -> TailedBubbleShape(mine, withTail = lastInGroup, radius = 18.dp, tail = tailWidth)
+        // Bubbles in a run from the same person tuck their inner corners together; the last one gets the point.
+        mine -> RoundedCornerShape(
+            topStart = 18.dp,
+            topEnd = if (firstInGroup) 18.dp else 6.dp,
+            bottomStart = 18.dp,
+            bottomEnd = if (lastInGroup) 4.dp else 6.dp,
         )
-    } else {
-        RoundedCornerShape(
-            topStart = if (firstInGroup) big else tucked,
-            topEnd = big,
-            bottomStart = if (lastInGroup) 4.dp else tucked,
-            bottomEnd = big,
+        else -> RoundedCornerShape(
+            topStart = if (firstInGroup) 18.dp else 6.dp,
+            topEnd = 18.dp,
+            bottomStart = if (lastInGroup) 4.dp else 6.dp,
+            bottomEnd = 18.dp,
         )
     }
+    // The tail sits in extra room on its side, so every bubble in the tailed style lines up.
+    val padStart = 12.dp + if (tailed && !mine) tailWidth else 0.dp
+    val padEnd = 12.dp + if (tailed && mine) tailWidth else 0.dp
     val rowTint by animateColorAsState(
         when {
             selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-            highlighted -> MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+            highlighted -> MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
             else -> Color.Transparent
         },
         label = "row-tint",
@@ -206,15 +229,27 @@ fun Bubble(
                 Column(
                     Modifier
                         .widthIn(max = 300.dp)
-                        .background(bg, shape)
+                        .then(if (bare) Modifier else Modifier.background(bg, shape))
                         .combinedClickable(
+                            onClickLabel = if (selectionMode) "Select or unselect" else null,
+                            onLongClickLabel = "Select",
                             onClick = { if (selectionMode) actions.onToggleSelect(m) },
                             onLongClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 actions.onToggleSelect(m)
                             },
                         )
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .semantics {
+                            if (canSwipe) {
+                                customActions = listOf(
+                                    CustomAccessibilityAction("Reply") { actions.onReply(m); true },
+                                )
+                            }
+                        }
+                        .then(
+                            if (bare) Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                            else Modifier.padding(start = padStart, end = padEnd, top = 8.dp, bottom = 8.dp)
+                        )
                 ) {
                     if (m.replyTo != null && !m.deleted) {
                         Quote(quoted, peerName, fg) { if (!selectionMode) actions.onJumpTo(m.replyTo) }
@@ -250,27 +285,44 @@ fun Bubble(
                             }
                             if (m.body.isNotBlank()) Spacer(Modifier.height(6.dp))
                         }
-                        if (!m.hasMedia || m.body.isNotBlank()) {
+                        if (bare && emoji > 0) {
+                            Text(
+                                m.body.trim(),
+                                fontSize = when (emoji) { 1 -> 52.sp; 2 -> 44.sp; else -> 36.sp },
+                                lineHeight = when (emoji) { 1 -> 60.sp; 2 -> 52.sp; else -> 44.sp },
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                        } else if (!m.hasMedia || m.body.isNotBlank()) {
                             Text(m.body, color = fg, style = MaterialTheme.typography.bodyLarge)
                         }
                     }
+                    // Without a bubble, the time and ticks sit on a small pill so they stay readable on any wallpaper.
+                    val metaFg = if (bare) MaterialTheme.colorScheme.onSurface else fg
                     Row(
-                        Modifier.align(Alignment.End).padding(top = 2.dp),
+                        Modifier
+                            .align(Alignment.End)
+                            .padding(top = 2.dp)
+                            .then(
+                                if (bare) Modifier
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f), RoundedCornerShape(50))
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                                else Modifier
+                            ),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (m.starred) {
-                            Icon(Icons.Filled.Star, null, tint = fg.copy(alpha = 0.6f), modifier = Modifier.size(11.dp))
+                            Icon(Icons.Filled.Star, null, tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
                             Spacer(Modifier.width(3.dp))
                         }
                         if (m.expireAt != null) {
-                            Icon(NookIcons.Clock, null, tint = fg.copy(alpha = 0.6f), modifier = Modifier.size(11.dp))
+                            Icon(NookIcons.Clock, null, tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
                             Spacer(Modifier.width(3.dp))
                         }
                         val meta = (if (m.edited && !m.deleted) "edited · " else "") + Format.time(m.sentAt)
-                        Text(meta, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.6f))
+                        Text(meta, style = MaterialTheme.typography.labelSmall, color = metaFg.copy(alpha = 0.75f))
                         if (mine && !m.deleted) {
                             Spacer(Modifier.width(4.dp))
-                            Ticks(m.status, fg)
+                            Ticks(m.status, metaFg)
                         }
                     }
                 }
@@ -294,7 +346,13 @@ fun Bubble(
                         } else {
                             reactions.distinct().joinToString(" ")
                         }
-                        Text(label, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp))
+                        Text(
+                            label,
+                            fontSize = 14.sp,
+                            modifier = Modifier
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .semantics { contentDescription = "Reactions: " + reactions.joinToString(", ") },
+                        )
                     }
                 }
             }
@@ -361,11 +419,70 @@ private fun Quote(quoted: MessageEntity?, peerName: String, fg: Color, onClick: 
 /** Clock while waiting, one tick once the relay has it, two coloured ticks once they've read it. */
 @Composable
 private fun Ticks(status: Int, fg: Color) {
-    val tint = if (status == MessageEntity.SEEN) MaterialTheme.colorScheme.primary else fg.copy(alpha = 0.6f)
+    val tint = if (status == MessageEntity.SEEN) MaterialTheme.colorScheme.primary else fg.copy(alpha = 0.7f)
     val icon = when (status) {
         MessageEntity.PENDING -> NookIcons.Clock
         MessageEntity.SENT -> Icons.Filled.Done
         else -> NookIcons.DoneAll
     }
-    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(15.dp))
+    val label = when (status) {
+        MessageEntity.PENDING -> "Sending"
+        MessageEntity.SENT -> "Sent"
+        MessageEntity.SEEN -> "Read"
+        MessageEntity.SCHEDULED -> "Scheduled"
+        else -> "Sent"
+    }
+    Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(15.dp))
+}
+
+/**
+ * The "tailed" bubble style: a rounded bubble with a small curved tail at the bottom corner on
+ * the sender's side. Only the last bubble of a run shows the tail; the room for it is always
+ * reserved so a run of bubbles lines up.
+ */
+class TailedBubbleShape(
+    private val mine: Boolean,
+    private val withTail: Boolean,
+    private val radius: Dp,
+    private val tail: Dp,
+) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val r = with(density) { radius.toPx() }.coerceAtMost(size.height / 2f)
+        val t = with(density) { tail.toPx() }
+        val w = size.width
+        val h = size.height
+        val left = if (mine) 0f else t
+        val right = if (mine) w - t else w
+        val tailCorner = if (withTail) CornerRadius.Zero else CornerRadius(r, r)
+        val body = Path().apply {
+            addRoundRect(
+                RoundRect(
+                    left = left, top = 0f, right = right, bottom = h,
+                    topLeftCornerRadius = CornerRadius(r, r),
+                    topRightCornerRadius = CornerRadius(r, r),
+                    bottomRightCornerRadius = if (mine) tailCorner else CornerRadius(r, r),
+                    bottomLeftCornerRadius = if (mine) CornerRadius(r, r) else tailCorner,
+                )
+            )
+        }
+        if (!withTail) return Outline.Generic(body)
+        val rise = minOf(h * 0.6f, r * 1.1f)
+        val tailPath = Path().apply {
+            if (mine) {
+                moveTo(right, h - rise)
+                quadraticBezierTo(right, h, w, h)
+                lineTo(right - r, h)
+                lineTo(right, h - rise)
+            } else {
+                moveTo(left, h - rise)
+                quadraticBezierTo(left, h, 0f, h)
+                lineTo(left + r, h)
+                lineTo(left, h - rise)
+            }
+            close()
+        }
+        val outline = Path()
+        outline.op(body, tailPath, PathOperation.Union)
+        return Outline.Generic(outline)
+    }
 }

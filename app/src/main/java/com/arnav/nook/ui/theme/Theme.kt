@@ -1,10 +1,28 @@
 package com.arnav.nook.ui.theme
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.sin
 
 // Warm, low-glare palette: amber light in a dark room.
 private val Dark = darkColorScheme(
@@ -51,7 +69,179 @@ private val Light = lightColorScheme(
     onError = Color(0xFFFFFFFF),
 )
 
+/** The four accent roles, one set for the dark theme and one for the light theme. */
+internal class AccentTones(val primary: Long, val onPrimary: Long, val container: Long, val onContainer: Long)
+
+/**
+ * Accent colour presets. The warm neutrals (backgrounds, surfaces, text) stay the same; only the
+ * accent changes. Every pair here meets WCAG AA contrast for text in both themes.
+ */
+class Accent internal constructor(val name: String, internal val dark: AccentTones, internal val light: AccentTones)
+
+val Accents: List<Accent> = listOf(
+    Accent("Amber", AccentTones(0xFFE0A458, 0xFF2A1A05, 0xFF4A3418, 0xFFFFDDB3), AccentTones(0xFF8A5310, 0xFFFFFFFF, 0xFFFFDDB3, 0xFF2C1700)),
+    Accent("Rose", AccentTones(0xFFF2A7C3, 0xFF4A1530, 0xFF63263F, 0xFFFFD9E6), AccentTones(0xFF9C3D63, 0xFFFFFFFF, 0xFFFFD9E3, 0xFF3E0021)),
+    Accent("Coral", AccentTones(0xFFFFB59E, 0xFF5C1A05, 0xFF7A2E16, 0xFFFFDBD0), AccentTones(0xFFA13D1F, 0xFFFFFFFF, 0xFFFFDBD0, 0xFF3A0B00)),
+    Accent("Teal", AccentTones(0xFF7FD4C8, 0xFF00332E, 0xFF1E4D47, 0xFFB9F0E6), AccentTones(0xFF006A61, 0xFFFFFFFF, 0xFFB5EDE3, 0xFF00201D)),
+    Accent("Ocean", AccentTones(0xFFA8C8FF, 0xFF06305F, 0xFF21477A, 0xFFD5E3FF), AccentTones(0xFF2F5F95, 0xFFFFFFFF, 0xFFD5E3FF, 0xFF001C3A)),
+    Accent("Violet", AccentTones(0xFFCDBDFF, 0xFF34245F, 0xFF4B3A78, 0xFFE8DDFF), AccentTones(0xFF63559A, 0xFFFFFFFF, 0xFFE8DDFF, 0xFF1F1050)),
+    Accent("Sage", AccentTones(0xFFA8D38C, 0xFF173806, 0xFF2D4F1D, 0xFFC4F0A6), AccentTones(0xFF3E6A2B, 0xFFFFFFFF, 0xFFBFEFA4, 0xFF0B2000)),
+    Accent("Graphite", AccentTones(0xFFC8C6C0, 0xFF30302C, 0xFF474641, 0xFFE5E2DB), AccentTones(0xFF5D5E59, 0xFFFFFFFF, 0xFFE3E2DC, 0xFF1B1C18)),
+)
+
+private fun accentOf(index: Int): Accent = Accents.getOrElse(index) { Accents[0] }
+
+/** The accent's main colour as an ARGB int, for drawing outside Compose (e.g. notification avatars). */
+fun accentArgb(index: Int, dark: Boolean): Int {
+    val a = accentOf(index)
+    return Color(if (dark) a.dark.primary else a.light.primary).toArgb()
+}
+
+/** Swatch colour for the accent picker. */
+fun accentSwatch(index: Int, dark: Boolean): Color {
+    val a = accentOf(index)
+    return Color(if (dark) a.dark.primary else a.light.primary)
+}
+
+private fun ColorScheme.withAccent(t: AccentTones): ColorScheme = copy(
+    primary = Color(t.primary),
+    onPrimary = Color(t.onPrimary),
+    primaryContainer = Color(t.container),
+    onPrimaryContainer = Color(t.onContainer),
+)
+
 @Composable
-fun NookTheme(darkTheme: Boolean, content: @Composable () -> Unit) {
-    MaterialTheme(colorScheme = if (darkTheme) Dark else Light, content = content)
+fun NookTheme(darkTheme: Boolean, accent: Int = 0, content: @Composable () -> Unit) {
+    val a = accentOf(accent)
+    val scheme = if (darkTheme) Dark.withAccent(a.dark) else Light.withAccent(a.light)
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+// ---------------------------------------------------------------- chat wallpapers
+
+/** Built-in chat backgrounds, drawn in code so they follow the theme and accent. Index 0 is plain. */
+val WallpaperNames: List<String> = listOf("Plain", "Dusk", "Glow", "Dots", "Lines", "Waves", "Bokeh", "Grid", "Aurora")
+
+/**
+ * The chat background. [id] is 0 for plain, 1 until [WallpaperNames].size for a built-in one,
+ * or the photo id from the settings, in which case [photo] is drawn under a soft scrim so
+ * bubbles stay readable.
+ */
+@Composable
+fun ChatWallpaper(id: Int, photo: ImageBitmap?, dark: Boolean, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    Box(modifier.background(scheme.background)) {
+        if (photo != null && id !in WallpaperNames.indices) {
+            Image(photo, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().background(scheme.background.copy(alpha = if (dark) 0.45f else 0.3f)))
+        } else if (id in 1 until WallpaperNames.size) {
+            Box(Modifier.fillMaxSize().drawBehind { drawWallpaper(id, scheme, dark) })
+        }
+    }
+}
+
+private fun DrawScope.drawWallpaper(id: Int, s: ColorScheme, dark: Boolean) {
+    val accent = s.primary
+    val ink = s.onBackground
+    val w = size.width
+    val h = size.height
+    when (id) {
+        1 -> drawRect(Brush.verticalGradient(listOf(s.primaryContainer.copy(alpha = if (dark) 0.55f else 0.6f), s.background)))
+        2 -> drawRect(
+            Brush.radialGradient(
+                listOf(accent.copy(alpha = if (dark) 0.22f else 0.18f), Color.Transparent),
+                center = Offset(w * 0.85f, h * 0.1f),
+                radius = maxOf(w, h) * 0.8f,
+            )
+        )
+        3 -> {
+            val step = 22.dp.toPx()
+            val r = 1.4.dp.toPx()
+            val c = ink.copy(alpha = 0.09f)
+            var y = step / 2
+            var row = 0
+            while (y < h) {
+                var x = if (row % 2 == 0) step / 2 else step
+                while (x < w) {
+                    drawCircle(c, r, Offset(x, y))
+                    x += step
+                }
+                y += step
+                row++
+            }
+        }
+        4 -> {
+            val step = 18.dp.toPx()
+            val c = ink.copy(alpha = 0.06f)
+            val stroke = 1.dp.toPx()
+            var x = -h
+            while (x < w) {
+                drawLine(c, Offset(x, h), Offset(x + h, 0f), stroke)
+                x += step
+            }
+        }
+        5 -> {
+            val gap = 34.dp.toPx()
+            val amp = 6.dp.toPx()
+            val stroke = Stroke(1.5.dp.toPx())
+            var y = gap / 2
+            var i = 0
+            while (y < h + gap) {
+                val p = Path()
+                var x = 0f
+                p.moveTo(0f, y)
+                while (x <= w) {
+                    p.lineTo(x, y + amp * sin((x / w * 4 * PI + i * 0.9).toFloat()))
+                    x += 6f
+                }
+                drawPath(p, accent.copy(alpha = if (i % 2 == 0) 0.12f else 0.07f), style = stroke)
+                y += gap
+                i++
+            }
+        }
+        6 -> {
+            // Fixed positions so the pattern doesn't jump between visits.
+            val spots = listOf(
+                0.15f to 0.12f, 0.8f to 0.08f, 0.55f to 0.3f, 0.1f to 0.45f, 0.9f to 0.5f,
+                0.35f to 0.62f, 0.7f to 0.78f, 0.2f to 0.88f, 0.95f to 0.95f, 0.5f to 0.98f,
+            )
+            for ((i, xy) in spots.withIndex()) {
+                val r = (28 + (i * 37) % 60).dp.toPx()
+                drawCircle(
+                    Brush.radialGradient(
+                        listOf(accent.copy(alpha = 0.16f), Color.Transparent),
+                        center = Offset(xy.first * w, xy.second * h),
+                        radius = r,
+                    ),
+                    r,
+                    Offset(xy.first * w, xy.second * h),
+                )
+            }
+        }
+        7 -> {
+            val step = 28.dp.toPx()
+            val c = ink.copy(alpha = 0.05f)
+            val stroke = 1.dp.toPx()
+            var x = 0f
+            while (x < w) { drawLine(c, Offset(x, 0f), Offset(x, h), stroke); x += step }
+            var y = 0f
+            while (y < h) { drawLine(c, Offset(0f, y), Offset(w, y), stroke); y += step }
+        }
+        8 -> {
+            drawRect(
+                Brush.radialGradient(
+                    listOf(accent.copy(alpha = 0.2f), Color.Transparent),
+                    center = Offset(w * 0.1f, h * 0.25f),
+                    radius = w * 0.9f,
+                )
+            )
+            drawRect(
+                Brush.radialGradient(
+                    listOf(s.secondary.copy(alpha = 0.16f), Color.Transparent),
+                    center = Offset(w * 0.9f, h * 0.8f),
+                    radius = w,
+                )
+            )
+        }
+    }
 }

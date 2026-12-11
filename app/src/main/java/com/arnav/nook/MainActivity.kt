@@ -1,7 +1,9 @@
 package com.arnav.nook
 
+import android.graphics.Color
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.biometric.BiometricManager
@@ -22,7 +24,7 @@ import com.arnav.nook.ui.theme.NookTheme
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
-class MainActivity : FragmentActivity() {
+open class MainActivity : FragmentActivity() {
 
     private val locked = mutableStateOf(false)
     private var promptShowing = false
@@ -32,6 +34,18 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         val container = applicationContext.appContainer
         locked.value = container.settings.appLock.value
+
+        // Status and navigation bar icons follow Nook's own light/dark setting, not the phone's.
+        lifecycleScope.launch {
+            container.settings.dark.collect { dark ->
+                val style = if (dark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+        }
 
         lifecycleScope.launch {
             combine(container.settings.blockScreenshots, container.forceSecure) { a, b -> a || b }.collect { block ->
@@ -45,9 +59,10 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val dark by container.settings.dark.collectAsState()
+            val accent by container.settings.accent.collectAsState()
             val ready by container.ready.collectAsState()
             val isLocked by locked
-            NookTheme(darkTheme = dark) {
+            NookTheme(darkTheme = dark, accent = accent) {
                 when {
                     !ready -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
                     isLocked -> LockScreen(onUnlock = ::askToUnlock)
@@ -60,6 +75,7 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         appContainer.startRelayIfPaired(this)
+        appContainer.updater.checkIfDue(appContainer.appScope)
     }
 
     override fun onResume() {
@@ -110,3 +126,9 @@ class MainActivity : FragmentActivity() {
             BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
     }
 }
+
+/**
+ * The same chat, opened as a floating chat bubble from a message notification. Android needs a
+ * separate, resizable activity for that; everything else is shared with [MainActivity].
+ */
+class BubbleActivity : MainActivity()

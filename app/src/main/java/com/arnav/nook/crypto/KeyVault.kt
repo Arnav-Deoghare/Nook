@@ -33,13 +33,23 @@ object KeyVault {
             return cipher.doFinal(ct)
         }
         val passphrase = Primitives.randomBytes(32)
+        store(context, passphrase)
+        return passphrase
+    }
+
+    /**
+     * Restoring a backup: the restored database comes with its own passphrase. It is wrapped with
+     * this phone's Keystore key, like a fresh one would be, and the old one is overwritten.
+     */
+    fun replacePassphrase(context: Context, passphrase: ByteArray) = store(context, passphrase)
+
+    private fun store(context: Context, passphrase: ByteArray) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
+        cipher.init(Cipher.ENCRYPT_MODE, wrappingKey())
         val out = cipher.iv + cipher.doFinal(passphrase)
         val tmp = File(context.noBackupFilesDir, "$FILE.tmp")
         tmp.writeBytes(out)
-        tmp.renameTo(file)
-        return passphrase
+        tmp.renameTo(File(context.noBackupFilesDir, FILE))
     }
 
     /** Used by "delete everything": the database becomes unreadable even if a copy survived. */

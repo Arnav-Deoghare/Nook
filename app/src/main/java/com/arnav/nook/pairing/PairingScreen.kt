@@ -3,6 +3,7 @@ package com.arnav.nook.pairing
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -60,11 +62,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.arnav.nook.appContainer
+import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.crypto.Invite
 import com.arnav.nook.crypto.Pairing
 import com.arnav.nook.crypto.PairingCode
@@ -85,7 +89,7 @@ private sealed class Step {
  * Other ways: show/scan a QR code, or copy/paste the code.
  */
 @Composable
-fun PairingScreen(onPaired: () -> Unit) {
+fun PairingScreen(onPaired: () -> Unit, onCancel: (() -> Unit)? = null) {
     val context = LocalContext.current
     val container = context.appContainer
     val scope = rememberCoroutineScope()
@@ -96,6 +100,43 @@ fun PairingScreen(onPaired: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) { myCode = container.chat.identity().pairingCode() }
+
+    // Restoring a backup instead of pairing (new phone, or moving from a debug to a release build).
+    var restoreUri by remember { mutableStateOf<Uri?>(null) }
+    var restoring by remember { mutableStateOf(false) }
+    var restoreError by remember { mutableStateOf<String?>(null) }
+    var restored by remember { mutableStateOf(false) }
+    val restorePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            restoreError = null
+            restoreUri = uri
+        }
+    }
+
+    fun restore(uri: Uri, passphrase: CharArray) {
+        restoring = true
+        restoreError = null
+        // On the app's own scope: once files start moving, leaving the screen must not stop it.
+        container.appScope.launch {
+            try {
+                val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Couldn't open that file.")
+                input.use { container.restore(it, passphrase) }
+                restoreUri = null
+                restored = true
+            } catch (e: BackupCrypto.WrongPassphraseException) {
+                restoreError = "That passphrase doesn't open this backup."
+            } catch (e: BackupCrypto.DamagedException) {
+                restoreError = e.message
+            } catch (e: IllegalStateException) {
+                restoreError = e.message
+            } catch (e: Exception) {
+                restoreError = "Couldn't restore: ${e.message}"
+            } finally {
+                passphrase.fill(' ')
+                restoring = false
+            }
+        }
+    }
 
     fun confirm(key: ByteArray, viaInvite: Boolean, back: Step) {
         scope.launch {
@@ -123,6 +164,9 @@ fun PairingScreen(onPaired: () -> Unit) {
         confirm(key, viaInvite = false, back = Step.Show)
     }
 
+    // "Pair again" from Settings: back on the first step returns to the chat unchanged.
+    BackHandler(enabled = step == Step.Start && onCancel != null) { onCancel?.invoke() }
+
     BackHandler(enabled = step != Step.Start) {
         error = null
         step = when (step) {
@@ -137,6 +181,8 @@ fun PairingScreen(onPaired: () -> Unit) {
                 onInvite = { error = null; step = Step.Host },
                 onJoin = { error = null; step = Step.Join },
                 onOther = { error = null; step = Step.Show },
+                onRestore = { restorePicker.launch(arrayOf("*/*")) },
+                onCancel = onCancel,
             )
             Step.Host -> HostStep(
                 onPeer = { key -> confirm(key, viaInvite = true, back = Step.Start) },
@@ -167,7 +213,7 @@ fun PairingScreen(onPaired: () -> Unit) {
                 viaInvite = s.viaInvite,
                 onPair = { name ->
                     scope.launch {
-                        container.chat.pair(name, s.peerKey)
+                        if (container.chat.pair(name, s.peerKey)) container.settings.setKeyChangeUnchecked(true)
                         onPaired()
                     }
                 },
@@ -175,10 +221,90 @@ fun PairingScreen(onPaired: () -> Unit) {
             )
         }
     }
+
+    restoreUri?.let { uri ->
+        RestoreDialog(
+            busy = restoring,
+            error = restoreError,
+            onCancel = { if (!restoring) restoreUri = null },
+            onRestore = { pass -> restore(uri, pass) },
+        )
+    }
+
+    if (restored) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Chat restored") },
+            text = {
+                Text(
+                    "Nook will restart to open it.\n\nThen remove Nook from the old phone (or use Delete everything " +
+                        "there), so the two copies don't get out of step."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+                    launch?.component?.let { context.startActivity(Intent.makeRestartActivityTask(it)) }
+                    Runtime.getRuntime().exit(0)
+                }) { Text("Restart Nook") }
+            },
+        )
+    }
 }
 
 @Composable
-private fun StartStep(onInvite: () -> Unit, onJoin: () -> Unit, onOther: () -> Unit) {
+private fun RestoreDialog(busy: Boolean, error: String?, onCancel: () -> Unit, onRestore: (CharArray) -> Unit) {
+    var pass by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Restore from a backup") },
+        text = {
+            Column {
+                Text(
+                    "This moves your chat to this phone: messages, media, settings and keys. Afterwards, remove " +
+                        "Nook from the old phone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    label = { Text("Backup passphrase") },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (busy) {
+                    Spacer(Modifier.height(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Restoring… keep Nook open", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                if (error != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onRestore(pass.toCharArray()) }, enabled = !busy && pass.isNotEmpty()) { Text("Restore") }
+        },
+        dismissButton = { TextButton(onClick = onCancel, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun StartStep(
+    onInvite: () -> Unit,
+    onJoin: () -> Unit,
+    onOther: () -> Unit,
+    onRestore: () -> Unit,
+    onCancel: (() -> Unit)?,
+) {
     Column(
         Modifier
             .fillMaxSize()
@@ -208,6 +334,11 @@ private fun StartStep(onInvite: () -> Unit, onJoin: () -> Unit, onOther: () -> U
         )
         Spacer(Modifier.height(32.dp))
         TextButton(onClick = onOther) { Text("Other ways: QR code or paste") }
+        if (onCancel != null) {
+            TextButton(onClick = onCancel) { Text("Cancel, keep the current pairing") }
+        } else {
+            TextButton(onClick = onRestore) { Text("Restore from a backup") }
+        }
     }
 }
 

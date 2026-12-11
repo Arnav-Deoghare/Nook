@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.LruCache
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -91,6 +93,86 @@ class PhotoStore(private val context: Context) {
         return result
     }
 
+    /**
+     * A sticker, GIF or image from the keyboard. GIFs, WebP and PNG are sent as they are, so
+     * animation and transparency survive; anything else goes through the normal photo path.
+     * Returns null if it can't be read or is too large for the relay.
+     */
+    suspend fun prepareKeyboardImage(uri: Uri, mime: String): Prepared? = withContext(Dispatchers.IO) {
+        if (mime !in KEEP_AS_IS) return@withContext try { prepare(uri) } catch (e: Exception) { null }
+        val bytes = try {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } catch (e: Exception) {
+            null
+        } ?: return@withContext null
+        if (bytes.size > ChatRepository.MAX_MEDIA_BYTES) return@withContext null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+        // No blurry placeholder: a sticker's transparent edges would turn black in a tiny JPEG.
+        Prepared(bytes, bounds.outWidth, bounds.outHeight, ByteArray(0))
+    }
+
+    /**
+     * A keyboard image ready to draw, animated if it's a GIF or animated WebP. Not cached:
+     * an animation can't be shared between two places on screen.
+     */
+    suspend fun drawable(m: MessageEntity): Drawable? {
+        val bytes = jpeg(m) ?: return null
+        return withContext(Dispatchers.Default) {
+            try {
+                ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- chat wallpaper
+
+    private val wallpaperFile: File get() = File(context.noBackupFilesDir, "wallpaper.jpg")
+
+    /**
+     * Saves a photo you picked as the chat background: shrunk to 1440 px and re-encoded, so no
+     * camera metadata is kept. It stays in Nook's private storage, outside the media folder.
+     */
+    suspend fun saveWallpaper(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val scale = WALLPAPER_EDGE.toFloat() / max(info.size.width, info.size.height)
+                if (scale < 1f) {
+                    decoder.setTargetSize(
+                        (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                        (info.size.height * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
+            }
+            val tmp = File(context.noBackupFilesDir, "wallpaper.tmp")
+            tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            bitmap.recycle()
+            tmp.renameTo(wallpaperFile)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    suspend fun wallpaper(): Bitmap? = withContext(Dispatchers.IO) {
+        val f = wallpaperFile
+        if (f.exists()) BitmapFactory.decodeFile(f.path) else null
+    }
+
+    fun deleteWallpaper() {
+        wallpaperFile.delete()
+    }
+
+    /** Where the sealed media files live; the backup copies them as they are. */
+    val mediaDir: File get() = dir
+
+    /** Your own wallpaper photo, if you picked one. */
+    val wallpaperPath: File get() = wallpaperFile
+
     fun newFileName(): String = java.util.UUID.randomUUID().toString() + ".bin"
 
     /** Writes an already-encrypted file. */
@@ -113,6 +195,7 @@ class PhotoStore(private val context: Context) {
 
     fun deleteAll() {
         dir.listFiles()?.forEach { it.delete() }
+        deleteWallpaper()
         cache.evictAll()
     }
 
@@ -213,7 +296,12 @@ class PhotoStore(private val context: Context) {
         m.mediaName?.let { return it }
         val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(m.sentAt))
         return when (m.kind) {
-            MessageEntity.KIND_PHOTO -> "Nook_$stamp.jpg"
+            MessageEntity.KIND_PHOTO -> "Nook_$stamp." + when (m.mediaMime) {
+                "image/gif" -> "gif"
+                "image/webp" -> "webp"
+                "image/png" -> "png"
+                else -> "jpg"
+            }
             MessageEntity.KIND_VIDEO -> "Nook_$stamp.mp4"
             MessageEntity.KIND_VOICE -> "Nook_voice_$stamp.m4a"
             else -> "Nook_$stamp.bin"
@@ -223,5 +311,9 @@ class PhotoStore(private val context: Context) {
     companion object {
         private const val MAX_EDGE = 1600
         private const val THUMB_EDGE = 24
+        private const val WALLPAPER_EDGE = 1440
+
+        /** Formats kept byte-for-byte when they come from the keyboard. */
+        val KEEP_AS_IS = setOf("image/gif", "image/webp", "image/png")
     }
 }

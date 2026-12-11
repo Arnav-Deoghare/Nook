@@ -22,6 +22,8 @@ abstract class NookDatabase : RoomDatabase() {
 
     companion object {
         const val NAME = "nook.db"
+        /** Must match the version in @Database above. Backups from a higher version are refused. */
+        const val VERSION = 4
 
         /** Version 3 adds photos. Existing chats and pairing are kept. */
         private val MIGRATION_2_3 = object : Migration(2, 3) {

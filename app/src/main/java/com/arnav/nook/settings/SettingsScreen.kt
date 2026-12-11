@@ -1,14 +1,44 @@
 package com.arnav.nook.settings
 
+import android.app.Activity
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
+import android.media.RingtoneManager
 import android.net.Uri
 import android.os.PowerManager
 import android.os.Process
+import android.provider.DocumentsContract
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.core.content.IntentCompat
+import com.arnav.nook.chat.TailedBubbleShape
+import com.arnav.nook.crypto.BackupCrypto
+import com.arnav.nook.transport.Notifications
+import com.arnav.nook.transport.Updater
+import com.arnav.nook.ui.theme.Accents
+import com.arnav.nook.ui.theme.ChatWallpaper
+import com.arnav.nook.ui.theme.WallpaperNames
+import com.arnav.nook.ui.theme.accentSwatch
+import com.arnav.nook.util.Format
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -123,12 +153,50 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     val typing by s.typingIndicator.collectAsState()
     val relayUrl by s.relayUrl.collectAsState()
     val relayToken by s.relayToken.collectAsState()
+    val accent by s.accent.collectAsState()
+    val wallpaper by s.wallpaper.collectAsState()
+    val bubbleStyle by s.bubbleStyle.collectAsState()
+    val tone by s.tone.collectAsState()
+    val muteUntil by s.muteUntil.collectAsState()
+    val quietHours by s.quietHours.collectAsState()
+    val quietStart by s.quietStart.collectAsState()
+    val quietEnd by s.quietEnd.collectAsState()
+    val wallpaperPhoto by container.wallpaperPhoto.collectAsState()
+    val update by container.updater.state.collectAsState()
+    var mutePicker by remember { mutableStateOf(false) }
+
+    // Android's own sound picker; the choice gets a fresh notification channel.
+    val tonePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val picked = result.data?.let {
+            IntentCompat.getParcelableExtra(it, RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java)
+        }
+        val value = when {
+            picked == null -> SettingsStore.TONE_SILENT
+            picked == Settings.System.DEFAULT_NOTIFICATION_URI -> ""
+            else -> picked.toString()
+        }
+        s.setTone(value)
+        Notifications.createChannels(context, s)
+    }
+    val wallpaperPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            if (container.photos.saveWallpaper(uri)) {
+                s.setWallpaper(SettingsStore.WALLPAPER_PHOTO)
+                container.loadWallpaperPhoto()
+            } else {
+                Toast.makeText(context, "Couldn't use that photo", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     var name by remember(peer.name) { mutableStateOf(peer.name) }
     var urlDraft by remember(relayUrl) { mutableStateOf(relayUrl) }
     var tokenDraft by remember(relayToken) { mutableStateOf(relayToken) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
+    var confirmRepair by remember { mutableStateOf(false) }
     var autoDeletePicker by remember { mutableStateOf(false) }
 
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -144,6 +212,43 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 }
             }
             Toast.makeText(context, if (ok) "Chat exported" else "Export failed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // Backup: ask for a passphrase, then where to save, then write it on the app's own scope.
+    val backupRunning by container.backupRunning.collectAsState()
+    var backupDialog by remember { mutableStateOf(false) }
+    var backupPass by remember { mutableStateOf<CharArray?>(null) }
+    val backupSaver = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val pass = backupPass
+        backupPass = null
+        if (uri == null || pass == null) {
+            pass?.fill(' ')
+            return@rememberLauncherForActivityResult
+        }
+        val appContext = context.applicationContext
+        container.appScope.launch {
+            val ok = try {
+                val out = appContext.contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IllegalStateException("Couldn't open the file")
+                out.use { container.backup(it, pass) }
+                true
+            } catch (e: Exception) {
+                android.util.Log.w("NookBackup", "Backup failed", e)
+                try { DocumentsContract.deleteDocument(appContext.contentResolver, uri) } catch (_: Exception) {}
+                false
+            } finally {
+                pass.fill(' ')
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    appContext,
+                    if (ok) "Backup saved. Keep the passphrase somewhere safe." else "Backup failed",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
@@ -182,6 +287,14 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     SafetyCode(peer.safetyCode)
                 }
                 Item(Icons.Filled.Share, "Show my pairing code", "Use it to pair again on a new phone", onClick = onShowMyCode)
+                Item(Icons.Filled.Refresh, "Pair again", "If they reinstalled Nook or got a new phone. Your messages stay.") {
+                    confirmRepair = true
+                }
+                Item(Icons.Filled.Home, "Add to home screen", "A shortcut that opens this chat directly") {
+                    if (!Notifications.pinShortcut(context, peer.name)) {
+                        Toast.makeText(context, "Your home screen app doesn't allow shortcuts", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
 
             Group("Privacy") {
@@ -211,11 +324,86 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     typing,
                     s::setTypingIndicator,
                 )
+            }
+
+            Group("Notifications") {
                 Toggle(Icons.Filled.Notifications, "Show text in notifications", "Off: notifications only say \"New message\"", preview, s::setNotificationPreview)
+                Item(
+                    icon = NookIcons.MusicNote,
+                    title = "Sound",
+                    subtitle = toneLabel(context, tone),
+                    onClick = {
+                        val current: Uri? = when (tone) {
+                            SettingsStore.TONE_SILENT -> null
+                            "" -> Settings.System.DEFAULT_NOTIFICATION_URI
+                            else -> Uri.parse(tone)
+                        }
+                        val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_NOTIFICATION)
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Message sound")
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true)
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI, Settings.System.DEFAULT_NOTIFICATION_URI)
+                            .putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, current)
+                        try {
+                            tonePicker.launch(intent)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "No sound picker on this phone", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+                Item(
+                    icon = NookIcons.BellOff,
+                    title = "Mute",
+                    subtitle = muteLabel(muteUntil),
+                    onClick = { mutePicker = true },
+                )
+                Toggle(
+                    NookIcons.Moon,
+                    "Quiet hours",
+                    "Messages still arrive, silently, from ${Format.clock(quietStart)} to ${Format.clock(quietEnd)}",
+                    quietHours,
+                    s::setQuietHours,
+                )
+                AnimatedVisibility(quietHours) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 66.dp, end = 16.dp, bottom = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(onClick = { pickTime(context, quietStart, s::setQuietStart) }) {
+                            Text("From ${Format.clock(quietStart)}")
+                        }
+                        OutlinedButton(onClick = { pickTime(context, quietEnd, s::setQuietEnd) }) {
+                            Text("To ${Format.clock(quietEnd)}")
+                        }
+                    }
+                }
             }
 
             Group("Appearance") {
-                Toggle(Icons.Filled.Star, "Dark theme", null, dark, s::setDark)
+                Toggle(NookIcons.Moon, "Dark theme", null, dark, s::setDark)
+                SectionLabel(NookIcons.Palette, "Accent colour", Accents.getOrNull(accent)?.name.orEmpty())
+                AccentPicker(selected = accent, dark = dark, onPick = s::setAccent)
+                SectionLabel(NookIcons.ChatBubble, "Bubble style", if (bubbleStyle == 1) "Tailed" else "Rounded")
+                BubbleStylePicker(selected = bubbleStyle, onPick = s::setBubbleStyle)
+                SectionLabel(NookIcons.Gallery, "Chat wallpaper", when {
+                    wallpaper == SettingsStore.WALLPAPER_PHOTO -> "Your photo"
+                    else -> WallpaperNames.getOrNull(wallpaper) ?: "Plain"
+                })
+                WallpaperPicker(
+                    selected = wallpaper,
+                    photo = wallpaperPhoto?.asImageBitmap(),
+                    dark = dark,
+                    onPick = { id ->
+                        s.setWallpaper(id)
+                        container.photos.deleteWallpaper()
+                        container.wallpaperPhoto.value = null
+                    },
+                    onPickPhoto = {
+                        wallpaperPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
             }
 
             Group("Connection") {
@@ -283,6 +471,14 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             }
 
             Group("Data") {
+                Item(
+                    Icons.Filled.Lock,
+                    "Back up chat",
+                    if (backupRunning) "Backing up… keep Nook open"
+                    else "Everything in one encrypted file, to move to a new phone or a fresh install.",
+                ) {
+                    if (!backupRunning) backupDialog = true
+                }
                 Item(Icons.Filled.Share, "Export chat", "Save a plain .txt copy, for example to your laptop. The copy isn't encrypted.") {
                     exporter.launch("nook-chat.txt")
                 }
@@ -293,11 +489,40 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             }
 
             Group("About") {
+                val updater = container.updater
+                if (update !is Updater.State.NotSetUp) {
+                    Item(
+                        icon = NookIcons.Update,
+                        title = when (val u = update) {
+                            is Updater.State.Available -> "Update to ${u.version}"
+                            else -> "Check for updates"
+                        },
+                        subtitle = when (val u = update) {
+                            Updater.State.Checking -> "Checking GitHub…"
+                            Updater.State.UpToDate -> "You're on the latest version (${updater.currentVersion})"
+                            is Updater.State.Available -> "Tap to download and install" +
+                                if (u.sizeBytes > 0) " (${"%.1f".format(u.sizeBytes / 1_000_000.0)} MB)" else ""
+                            is Updater.State.Downloading -> "Downloading… ${u.percent}%"
+                            is Updater.State.Failed -> u.reason
+                            else -> "Version ${updater.currentVersion}. Checked once a day."
+                        },
+                        warn = update is Updater.State.Available,
+                        onClick = {
+                            scope.launch {
+                                when (update) {
+                                    is Updater.State.Available -> updater.downloadAndInstall(context)
+                                    Updater.State.Checking, is Updater.State.Downloading -> Unit
+                                    else -> updater.check()
+                                }
+                            }
+                        },
+                    )
+                }
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
                     IconBadge(Icons.Filled.Info, MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(14.dp))
                     Text(
-                        "Nook 1.0. X25519 key agreement, HKDF-SHA256, a hash ratchet for forward secrecy, " +
+                        "Nook ${container.updater.currentVersion}. X25519 key agreement, HKDF-SHA256, a hash ratchet for forward secrecy, " +
                             "and AES-256-GCM per message. Messages are padded so their length is hidden. " +
                             "The database is encrypted with SQLCipher, using a key held in the Android Keystore. " +
                             "No accounts, no phone numbers, no Google services.",
@@ -347,6 +572,90 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
         )
     }
 
+    if (mutePicker) {
+        val options = listOf(
+            "Off" to 0L,
+            "For 1 hour" to 60 * 60 * 1000L,
+            "For 8 hours" to 8 * 60 * 60 * 1000L,
+            "Until I turn it back on" to SettingsStore.MUTE_ALWAYS,
+        )
+        AlertDialog(
+            onDismissRequest = { mutePicker = false },
+            title = { Text("Mute notifications") },
+            text = {
+                Column {
+                    Text(
+                        "Messages still arrive and show up, just without sound or vibration.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val now = System.currentTimeMillis()
+                    for ((label, length) in options) {
+                        val chosen = when (length) {
+                            0L -> muteUntil <= now
+                            SettingsStore.MUTE_ALWAYS -> muteUntil == SettingsStore.MUTE_ALWAYS
+                            else -> false
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .selectable(selected = chosen, role = Role.RadioButton) {
+                                    mutePicker = false
+                                    s.setMuteUntil(
+                                        when (length) {
+                                            0L -> 0L
+                                            SettingsStore.MUTE_ALWAYS -> SettingsStore.MUTE_ALWAYS
+                                            else -> System.currentTimeMillis() + length
+                                        }
+                                    )
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = chosen, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(label)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { mutePicker = false }) { Text("Close") } },
+        )
+    }
+
+    if (confirmRepair) {
+        AlertDialog(
+            onDismissRequest = { confirmRepair = false },
+            title = { Text("Pair again?") },
+            text = {
+                Text(
+                    "Use this when ${peer.name} reinstalled Nook or moved to a new phone without a backup. " +
+                        "Your messages stay on this phone. You both go through pairing again, and if their " +
+                        "security code changed, the chat will tell you so you can compare it."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirmRepair = false
+                    container.repairing.value = true
+                }) { Text("Pair again") }
+            },
+            dismissButton = { OutlinedButton(onClick = { confirmRepair = false }) { Text("Cancel") } },
+        )
+    }
+
+    if (backupDialog) {
+        BackupDialog(
+            onCancel = { backupDialog = false },
+            onConfirm = { pass ->
+                backupDialog = false
+                backupPass = pass
+                backupSaver.launch("nook-backup-${java.time.LocalDate.now()}.nookbackup")
+            },
+        )
+    }
+
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -389,6 +698,61 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             dismissButton = { OutlinedButton(onClick = { confirmWipe = false }) { Text("Cancel") } },
         )
     }
+}
+
+@Composable
+private fun BackupDialog(onCancel: () -> Unit, onConfirm: (CharArray) -> Unit) {
+    var pass by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    val tooShort = pass.length < BackupCrypto.MIN_PASSPHRASE
+    val mismatch = again.isNotEmpty() && again != pass
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Back up chat") },
+        text = {
+            Column {
+                Text(
+                    "Saves messages, photos, voice notes, videos, files, settings and keys in one encrypted file. " +
+                        "Save it somewhere off this phone, like Drive or your laptop.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Without the passphrase the backup can't be opened, and nobody can reset it.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = pass,
+                    onValueChange = { pass = it },
+                    label = { Text("Passphrase") },
+                    supportingText = { Text("At least ${BackupCrypto.MIN_PASSPHRASE} characters") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = again,
+                    onValueChange = { again = it },
+                    label = { Text("Type it again") },
+                    isError = mismatch,
+                    supportingText = { if (mismatch) Text("Doesn't match") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(pass.toCharArray()) }, enabled = !tooShort && again == pass) {
+                Text("Choose where to save")
+            }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+    )
 }
 
 @Composable
@@ -474,10 +838,11 @@ private fun Toggle(icon: ImageVector, title: String, subtitle: String?, checked:
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         onChange(it)
     }
+    // The whole row is one switch for TalkBack, read as its title.
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { flip(!checked) }
+            .toggleable(value = checked, role = Role.Switch, onValueChange = flip)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -490,7 +855,7 @@ private fun Toggle(icon: ImageVector, title: String, subtitle: String?, checked:
             }
         }
         Spacer(Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = flip)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
@@ -531,6 +896,199 @@ private fun Item(
             tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
         )
     }
+}
+
+@Composable
+private fun SectionLabel(icon: ImageVector, title: String, value: String) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconBadge(icon, MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(14.dp))
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** A row of accent colour swatches. */
+@Composable
+private fun AccentPicker(selected: Int, dark: Boolean, onPick: (Int) -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 66.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for ((i, a) in Accents.withIndex()) {
+            val chosen = i == selected
+            Box(
+                Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(accentSwatch(i, dark))
+                    .border(
+                        width = if (chosen) 3.dp else 0.dp,
+                        color = if (chosen) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                        shape = CircleShape,
+                    )
+                    .selectable(selected = chosen, role = Role.RadioButton) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onPick(i)
+                    }
+                    .semantics { contentDescription = a.name },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (chosen) {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+    }
+}
+
+/** Rounded or tailed bubbles, each shown as a tiny pair of bubbles. */
+@Composable
+private fun BubbleStylePicker(selected: Int, onPick: (Int) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 66.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        for ((style, name) in listOf(0 to "Rounded", 1 to "Tailed")) {
+            val chosen = style == selected
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .border(
+                        width = if (chosen) 2.dp else 1.dp,
+                        color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(16.dp),
+                    )
+                    .selectable(selected = chosen, role = Role.RadioButton) { onPick(style) }
+                    .padding(10.dp),
+            ) {
+                MiniBubble(mine = false, style = style)
+                Spacer(Modifier.height(4.dp))
+                MiniBubble(mine = true, style = style)
+                Spacer(Modifier.height(6.dp))
+                Text(name, style = MaterialTheme.typography.labelLarge, modifier = Modifier.align(Alignment.CenterHorizontally))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniBubble(mine: Boolean, style: Int) {
+    val shape = if (style == 1) {
+        TailedBubbleShape(mine, withTail = true, radius = 10.dp, tail = 5.dp)
+    } else if (mine) {
+        RoundedCornerShape(10.dp, 10.dp, 3.dp, 10.dp)
+    } else {
+        RoundedCornerShape(10.dp, 10.dp, 10.dp, 3.dp)
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart) {
+        Box(
+            Modifier
+                .width(if (mine) 64.dp else 80.dp)
+                .height(20.dp)
+                .background(
+                    if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape,
+                )
+        )
+    }
+}
+
+/** Built-in backgrounds as small previews, then "Your photo". */
+@Composable
+private fun WallpaperPicker(
+    selected: Int,
+    photo: androidx.compose.ui.graphics.ImageBitmap?,
+    dark: Boolean,
+    onPick: (Int) -> Unit,
+    onPickPhoto: () -> Unit,
+) {
+    val ids = WallpaperNames.indices.toList() + SettingsStore.WALLPAPER_PHOTO
+    LazyRow(
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 66.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        itemsIndexed(ids) { _, id ->
+            val isPhoto = id == SettingsStore.WALLPAPER_PHOTO
+            val chosen = id == selected
+            val name = if (isPhoto) "Your photo" else WallpaperNames[id]
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier
+                        .width(64.dp)
+                        .aspectRatio(9f / 16f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .border(
+                            width = if (chosen) 3.dp else 1.dp,
+                            color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .selectable(selected = chosen, role = Role.RadioButton) {
+                            if (isPhoto) onPickPhoto() else onPick(id)
+                        }
+                        .semantics { contentDescription = "$name wallpaper" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ChatWallpaper(
+                        id = if (isPhoto && photo == null) 0 else id,
+                        photo = if (isPhoto) photo else null,
+                        dark = dark,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                    if (isPhoto && photo == null) {
+                        Icon(NookIcons.Gallery, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+private fun toneLabel(context: Context, tone: String): String = when (tone) {
+    "" -> "Phone's default sound"
+    SettingsStore.TONE_SILENT -> "None"
+    else -> try {
+        RingtoneManager.getRingtone(context, Uri.parse(tone))?.getTitle(context) ?: "Custom sound"
+    } catch (e: Exception) {
+        "Custom sound"
+    }
+}
+
+private fun muteLabel(until: Long): String {
+    val now = System.currentTimeMillis()
+    return when {
+        until == SettingsStore.MUTE_ALWAYS -> "Muted until you turn it back on"
+        until > now -> "Muted until ${Format.time(until)}" + if (Format.dayKey(until) != Format.dayKey(now)) " tomorrow" else ""
+        else -> "Off"
+    }
+}
+
+private fun pickTime(context: Context, minutes: Int, onPicked: (Int) -> Unit) {
+    TimePickerDialog(
+        context,
+        { _, hour, minute -> onPicked(hour * 60 + minute) },
+        minutes / 60,
+        minutes % 60,
+        DateFormat.is24HourFormat(context),
+    ).show()
 }
 
 private fun isIgnoringBattery(context: Context): Boolean =

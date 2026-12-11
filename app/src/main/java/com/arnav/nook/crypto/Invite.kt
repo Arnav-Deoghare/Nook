@@ -1,5 +1,14 @@
 package com.arnav.nook.crypto
 
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+
 /**
  * One-code pairing.
  *
@@ -100,4 +109,174 @@ object MediaCrypto {
     }
 
     fun digest(sealed: ByteArray): String = Primitives.hex(Primitives.sha256(sealed))
+}
+
+/**
+ * Seals a whole backup file with a passphrase the person chooses.
+ *
+ * Key: PBKDF2-HMAC-SHA256 over the passphrase with a random 16-byte salt (600,000 rounds, stored
+ * in the header so it can be raised later). The data is cut into 1 MiB chunks, each sealed with
+ * AES-256-GCM under its own random nonce. Every chunk's associated data is the header, the chunk
+ * number and a "last chunk" flag, so chunks can't be reordered, swapped between backups, dropped
+ * or cut off at the end without the file being rejected.
+ *
+ * Layout: "NOOKBAK1" | rounds (4) | salt (16), then per chunk: last (1) | length (4) | nonce (12) | ciphertext+tag.
+ * Streams in both directions, so backups with lots of media never have to fit in memory.
+ */
+object BackupCrypto {
+    private val MAGIC = "NOOKBAK1".toByteArray()
+    const val ROUNDS = 600_000
+    const val MIN_PASSPHRASE = 10
+    private const val CHUNK = 1 shl 20
+    private const val TAG = 16
+
+    class WrongPassphraseException : IOException("Wrong passphrase, or not a Nook backup")
+    class DamagedException(why: String) : IOException("The backup file is damaged ($why)")
+
+    internal fun deriveKey(passphrase: CharArray, salt: ByteArray, rounds: Int): ByteArray {
+        val spec = PBEKeySpec(passphrase, salt, rounds, 256)
+        try {
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    private fun aad(header: ByteArray, index: Long, last: Boolean): ByteArray =
+        header + ByteBuffer.allocate(9).putLong(index).put(if (last) 1 else 0).array()
+
+    /** Everything written to the returned stream is sealed into [out]. Closing it finishes the file and closes [out]. */
+    fun sealing(out: OutputStream, passphrase: CharArray, rounds: Int = ROUNDS): OutputStream {
+        val salt = Primitives.randomBytes(16)
+        val header = MAGIC + ByteBuffer.allocate(4).putInt(rounds).array() + salt
+        val key = deriveKey(passphrase, salt, rounds)
+        out.write(header)
+        return object : OutputStream() {
+            private val buf = ByteArray(CHUNK)
+            private var used = 0
+            private var index = 0L
+            private var closed = false
+
+            private fun emit(last: Boolean) {
+                val nonce = Primitives.randomBytes(Primitives.GCM_NONCE)
+                val ct = Primitives.aesGcmEncrypt(key, nonce, buf.copyOf(used), aad(header, index, last))
+                out.write(if (last) 1 else 0)
+                out.write(ByteBuffer.allocate(4).putInt(ct.size).array())
+                out.write(nonce)
+                out.write(ct)
+                index++
+                used = 0
+            }
+
+            override fun write(b: Int) {
+                write(byteArrayOf(b.toByte()), 0, 1)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                check(!closed)
+                var o = off
+                var left = len
+                while (left > 0) {
+                    if (used == CHUNK) emit(last = false)
+                    val take = minOf(left, CHUNK - used)
+                    System.arraycopy(b, o, buf, used, take)
+                    used += take
+                    o += take
+                    left -= take
+                }
+            }
+
+            override fun flush() = out.flush()
+
+            override fun close() {
+                if (closed) return
+                closed = true
+                emit(last = true)
+                key.fill(0)
+                out.close()
+            }
+        }
+    }
+
+    /**
+     * Opens a sealed backup. Throws [WrongPassphraseException] straight away if the passphrase
+     * doesn't fit, and [DamagedException] while reading if anything was changed or cut off.
+     */
+    fun opening(input: InputStream, passphrase: CharArray): InputStream {
+        val din = DataInputStream(input)
+        val magic = ByteArray(MAGIC.size)
+        try {
+            din.readFully(magic)
+        } catch (e: EOFException) {
+            throw WrongPassphraseException()
+        }
+        if (!magic.contentEquals(MAGIC)) throw WrongPassphraseException()
+        val rounds = din.readInt()
+        if (rounds !in 100_000..10_000_000) throw DamagedException("bad header")
+        val salt = ByteArray(16).also { din.readFully(it) }
+        val header = magic + ByteBuffer.allocate(4).putInt(rounds).array() + salt
+        val key = deriveKey(passphrase, salt, rounds)
+
+        return object : InputStream() {
+            private var chunk = ByteArray(0)
+            private var pos = 0
+            private var index = 0L
+            private var done = false
+
+            /** Reads and opens the next chunk. Returns false at the proper end of the file. */
+            private fun next(): Boolean {
+                if (done) return false
+                val flag: Int
+                val nonce = ByteArray(Primitives.GCM_NONCE)
+                val ct: ByteArray
+                try {
+                    flag = din.readUnsignedByte()
+                    if (flag > 1) throw DamagedException("bad chunk")
+                    val len = din.readInt()
+                    if (len < TAG || len > CHUNK + TAG) throw DamagedException("bad chunk")
+                    din.readFully(nonce)
+                    ct = ByteArray(len).also { din.readFully(it) }
+                } catch (e: EOFException) {
+                    throw DamagedException("cut off")
+                }
+                val last = flag == 1
+                val plain = Primitives.aesGcmDecrypt(key, nonce, ct, aad(header, index, last))
+                    ?: throw if (index == 0L) WrongPassphraseException() else DamagedException("chunk $index")
+                index++
+                chunk = plain
+                pos = 0
+                if (last) {
+                    done = true
+                    if (din.read() != -1) throw DamagedException("extra data at the end")
+                }
+                return true
+            }
+
+            /** Opens the first chunk at once so a wrong passphrase shows up before anything else happens. */
+            init {
+                next()
+            }
+
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) == -1) -1 else one[0].toInt() and 0xff
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (len == 0) return 0
+                while (pos == chunk.size) {
+                    if (!next()) return -1
+                }
+                val take = minOf(len, chunk.size - pos)
+                System.arraycopy(chunk, pos, b, off, take)
+                pos += take
+                return take
+            }
+
+            override fun close() {
+                key.fill(0)
+                din.close()
+            }
+        }
+    }
 }

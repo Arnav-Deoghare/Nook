@@ -1,6 +1,17 @@
 package com.arnav.nook.chat
 
 import android.graphics.Bitmap
+import android.graphics.drawable.Animatable as PlatformAnimatable
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.compose.foundation.Canvas
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -418,11 +429,19 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
     }
 }
 
+/** A sticker, GIF or image that came from the keyboard (kept in its own format, maybe animated). */
+val MessageEntity.isKeyboardImage: Boolean
+    get() = kind == MessageEntity.KIND_PHOTO && !viewOnce && mediaMime in PhotoStore.KEEP_AS_IS
+
 /** The picture part of a photo bubble. */
 @Composable
 fun PhotoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () -> Unit) {
     if (m.viewOnce) {
         ViewOnceRow(m, fg, onOpen, onRetry)
+        return
+    }
+    if (m.isKeyboardImage) {
+        StickerContent(m, fg, onRetry)
         return
     }
     val container = LocalContext.current.appContainer
@@ -485,6 +504,70 @@ fun PhotoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () ->
             color = fg.copy(alpha = 0.7f),
             modifier = Modifier.padding(top = 4.dp),
         )
+    }
+}
+
+/**
+ * A keyboard sticker or GIF, drawn without a frame so transparent stickers float on the chat.
+ * GIFs and animated WebP play on a loop while they're on screen.
+ */
+@Composable
+private fun StickerContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
+    val container = LocalContext.current.appContainer
+    val drawable by produceState<Drawable?>(null, m.id, m.mediaState, m.mediaFile) {
+        value = if (m.mediaState == MessageEntity.MEDIA_READY && m.mediaFile != null) container.photos.drawable(m) else null
+    }
+    val ratio = if (m.mediaWidth > 0 && m.mediaHeight > 0) {
+        (m.mediaWidth.toFloat() / m.mediaHeight).coerceIn(0.5f, 2f)
+    } else {
+        1f
+    }
+    // Each new animation frame bumps this, which redraws only the canvas below.
+    var frame by remember { mutableIntStateOf(0) }
+    val d = drawable
+    if (d != null) {
+        DisposableEffect(d) {
+            val handler = Handler(Looper.getMainLooper())
+            d.callback = object : Drawable.Callback {
+                override fun invalidateDrawable(who: Drawable) { frame++ }
+                override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+                    handler.postAtTime(what, who, `when`.coerceAtLeast(SystemClock.uptimeMillis()))
+                }
+                override fun unscheduleDrawable(who: Drawable, what: Runnable) {
+                    handler.removeCallbacks(what, who)
+                }
+            }
+            (d as? PlatformAnimatable)?.start()
+            onDispose {
+                (d as? PlatformAnimatable)?.stop()
+                d.callback = null
+                handler.removeCallbacksAndMessages(null)
+            }
+        }
+    }
+    Box(
+        Modifier
+            .width(170.dp)
+            .aspectRatio(ratio)
+            .semantics { contentDescription = if (m.mediaMime == "image/gif") "GIF" else "Sticker" }
+            .clickable(enabled = m.mediaState == MessageEntity.MEDIA_FAILED) { onRetry() },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (d != null) {
+            Canvas(Modifier.fillMaxSize()) {
+                if (frame < 0) return@Canvas // reading it ties the redraw to the next frame
+                d.setBounds(0, 0, size.width.toInt(), size.height.toInt())
+                drawIntoCanvas { d.draw(it.nativeCanvas) }
+            }
+        } else {
+            Box(Modifier.fillMaxSize().clip(RoundedCornerShape(16.dp)).background(fg.copy(alpha = 0.08f)))
+        }
+        when (m.mediaState) {
+            MessageEntity.MEDIA_UPLOADING, MessageEntity.MEDIA_DOWNLOADING ->
+                CircularProgressIndicator(Modifier.size(26.dp), color = fg, strokeWidth = 2.dp)
+            MessageEntity.MEDIA_FAILED -> Overlay("Not sent. Tap to retry")
+            MessageEntity.MEDIA_GONE -> Overlay("Expired on the relay")
+        }
     }
 }
 

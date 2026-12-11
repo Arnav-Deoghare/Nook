@@ -181,4 +181,70 @@ class CryptoTest {
         assertNull(MediaCrypto.open(key, sealed))
         assertNull(MediaCrypto.open(MediaCrypto.newKey(), MediaCrypto.seal(key, photo)))
     }
+
+    // ---- backups (fewer PBKDF2 rounds than real backups, to keep the tests quick)
+
+    private fun sealBackup(data: ByteArray, pass: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        BackupCrypto.sealing(out, pass.toCharArray(), rounds = 100_000).use { it.write(data) }
+        return out.toByteArray()
+    }
+
+    private fun openBackup(sealed: ByteArray, pass: String): ByteArray =
+        BackupCrypto.opening(java.io.ByteArrayInputStream(sealed), pass.toCharArray()).use { it.readBytes() }
+
+    @Test
+    fun backupRoundTripsAcrossManyChunks() {
+        val data = ByteArray(3 * (1 shl 20) + 12_345) { (it * 31 % 253).toByte() }
+        assertArrayEquals(data, openBackup(sealBackup(data, "correct horse battery"), "correct horse battery"))
+        assertArrayEquals(ByteArray(0), openBackup(sealBackup(ByteArray(0), "correct horse battery"), "correct horse battery"))
+    }
+
+    @Test(expected = BackupCrypto.WrongPassphraseException::class)
+    fun backupRejectsWrongPassphrase() {
+        openBackup(sealBackup(ByteArray(5000) { 7 }, "correct horse battery"), "correct horse batterz")
+    }
+
+    @Test
+    fun backupRejectsTamperingAndCuttingOff() {
+        val data = ByteArray(2 * (1 shl 20) + 10) { (it % 199).toByte() }
+        val sealed = sealBackup(data, "correct horse battery")
+
+        val flipped = sealed.copyOf().also { it[it.size - 40] = (it[it.size - 40].toInt() xor 1).toByte() }
+        var failed = false
+        try { openBackup(flipped, "correct horse battery") } catch (e: BackupCrypto.DamagedException) { failed = true }
+        assertTrue(failed)
+
+        // Drop the last chunk entirely: the end of a whole chunk, so only the "last" flag can catch it.
+        val fullChunk = 1 + 4 + 12 + (1 shl 20) + 16
+        val cut = sealed.copyOf(28 + fullChunk * 2)
+        failed = false
+        try { openBackup(cut, "correct horse battery") } catch (e: BackupCrypto.DamagedException) { failed = true }
+        assertTrue(failed)
+    }
+
+    @Test
+    fun restoredPhoneSkipsAheadAndIsStillUnderstood() {
+        val (pa, pb) = pair()
+        var a = pa.session
+        var b = pb.session
+        repeat(3) {
+            val e = Session.encrypt(a, "before".toByteArray()); a = e.state
+            b = Session.decrypt(b, e.envelope)!!.state
+        }
+        // The backup holds `a` as it is now; the old install then sends a few more.
+        val backup = a
+        repeat(5) {
+            val e = Session.encrypt(a, "old phone".toByteArray()); a = e.state
+            b = Session.decrypt(b, e.envelope)!!.state
+        }
+        val restored = Session.skipAhead(backup)
+        assertEquals(backup.sendCounter + Session.RESTORE_JUMP, restored.sendCounter)
+        val e = Session.encrypt(restored, "new phone".toByteArray())
+        val d = Session.decrypt(b, e.envelope)
+        assertNotNull(d)
+        assertEquals("new phone", String(d!!.plaintext))
+        // Without the jump the new phone would reuse numbers the other side has already seen.
+        assertNull(Session.decrypt(b, Session.encrypt(backup, "reused".toByteArray()).envelope))
+    }
 }

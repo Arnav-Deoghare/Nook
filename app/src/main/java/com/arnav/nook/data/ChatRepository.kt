@@ -80,9 +80,16 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     /** Throws [Pairing.SamePhoneException] if the user scanned their own code. */
     suspend fun preview(peerPublicKey: ByteArray): PairingResult = Pairing.derive(identity(), peerPublicKey)
 
-    suspend fun pair(name: String, peerPublicKey: ByteArray) {
+    /**
+     * Saves the pairing. Pairing again while already paired ("Pair again" in Settings) keeps the
+     * messages: the ratchet and topics start fresh, anything still queued for the old pairing is
+     * dropped, and the chat gets a note. Returns true when their key differs from before, so the
+     * person should compare the new safety code.
+     */
+    suspend fun pair(name: String, peerPublicKey: ByteArray): Boolean {
         val result = preview(peerPublicKey)
-        lock.withLock {
+        return lock.withLock { db.withTransaction {
+            val old = peers.get()
             peers.put(
                 PeerEntity(
                     name = name.trim().ifBlank { "Them" },
@@ -99,10 +106,34 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     pairedAt = System.currentTimeMillis(),
                 )
             )
-        }
+            if (old == null) return@withTransaction false
+            db.outboxDao().clear()
+            val changed = !old.publicKey.contentEquals(peerPublicKey)
+            insertNotice(
+                if (changed) "Security code changed. Compare the new code with them before trusting new messages."
+                else "Paired again. Same security code as before."
+            )
+            changed
+        } }
     }
 
     suspend fun rename(name: String) = peers.rename(name.trim().ifBlank { "Them" })
+
+    // ---------------------------------------------------------------- backup
+
+    /**
+     * First start after restoring a backup. The sending chain jumps ahead so numbers the old
+     * install may have used after the backup are never reused, and the chat gets a note.
+     */
+    suspend fun afterRestore() {
+        lock.withLock {
+            db.withTransaction {
+                val peer = peers.get() ?: return@withTransaction
+                peers.put(peer.with(Session.skipAhead(peer.session())))
+                insertNotice("Restored from a backup")
+            }
+        }
+    }
 
     // ---------------------------------------------------------------- sending
 

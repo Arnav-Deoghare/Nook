@@ -124,6 +124,20 @@ object Session {
         return Decrypted(next, plain)
     }
 
+    /** How far a restored phone jumps its sending chain. Well inside the other side's [MAX_SKIP]. */
+    const val RESTORE_JUMP = 1000L
+
+    /**
+     * Moves the sending chain [steps] ahead without sending anything. Used after restoring a
+     * backup: the old install may have sent messages after the backup was made, and reusing their
+     * numbers would make the other phone drop ours as duplicates.
+     */
+    fun skipAhead(state: SessionState, steps: Long = RESTORE_JUMP): SessionState {
+        var chain = state.sendChain
+        repeat(steps.toInt()) { chain = nextChain(chain) }
+        return SessionState(chain, state.sendCounter + steps, state.recvChain, state.recvCounter, state.skipped)
+    }
+
     internal fun pad(plain: ByteArray): ByteArray {
         val total = ((plain.size + 2 + PAD_BLOCK - 1) / PAD_BLOCK) * PAD_BLOCK
         val out = ByteArray(total)

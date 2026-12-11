@@ -5,8 +5,10 @@ local.properties
 *.apk
 *.aab
 captures/
+dist/
 .externalNativeBuild/
 .cxx/
+.kotlin/
 
 # Setup helper state
 .last-device.txt

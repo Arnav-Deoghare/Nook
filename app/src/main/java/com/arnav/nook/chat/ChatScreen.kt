@@ -25,11 +25,13 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -59,6 +61,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -67,15 +70,19 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.arnav.nook.BubbleActivity
 import com.arnav.nook.Connection
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.ChatRepository
+import com.arnav.nook.data.PhotoStore
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.PeerEntity
 import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.preview
 import com.arnav.nook.transport.Notifications
+import com.arnav.nook.transport.Updater
 import com.arnav.nook.ui.NookIcons
+import com.arnav.nook.ui.theme.ChatWallpaper
 import com.arnav.nook.util.Format
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -143,6 +150,11 @@ fun ChatScreen(
     val askedBattery by container.settings.askedBattery.collectAsState()
     val chatVisible by container.chatVisible.collectAsState()
     val typingUntil by container.peerTypingUntil.collectAsState()
+    val bubbleStyle by container.settings.bubbleStyle.collectAsState()
+    val wallpaper by container.settings.wallpaper.collectAsState()
+    val wallpaperPhoto by container.wallpaperPhoto.collectAsState()
+    val wallpaperImage = remember(wallpaperPhoto) { wallpaperPhoto?.asImageBitmap() }
+    val dark by container.settings.dark.collectAsState()
 
     // A slow clock so disappearing messages vanish on time, plus a wake-up when "typing…" runs out.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -186,7 +198,8 @@ fun ChatScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     container.chatVisible.value = true
-                    Notifications.cancelMessages(context)
+                    // In a chat bubble the notification *is* the bubble, so leave it be.
+                    if (context !is BubbleActivity) Notifications.cancelMessages(context)
                     batteryOk = isIgnoringBattery(context)
                 }
                 Lifecycle.Event.ON_PAUSE -> container.chatVisible.value = false
@@ -202,6 +215,9 @@ fun ChatScreen(
             container.chatVisible.value = false
         }
     }
+
+    // Keeps the conversation shortcut (launcher long-press, notifications, bubbles) named right.
+    LaunchedEffect(peer.name) { Notifications.publishShortcut(context, peer.name) }
 
     // Anything new while we're looking at it counts as read.
     LaunchedEffect(messages.size, chatVisible) {
@@ -256,9 +272,16 @@ fun ChatScreen(
         } else {
             scope.launch {
                 listState.animateScrollToItem(index)
-                highlighted = id
-                delay(1_500)
-                if (highlighted == id) highlighted = null
+                // Lift it from the bottom edge to about a third of the way up, so it's easy to spot.
+                val lift = listState.layoutInfo.viewportSize.height / 3f
+                if (index > 0 && lift > 0f) listState.animateScrollBy(-lift)
+                // Two soft flashes.
+                repeat(2) {
+                    highlighted = id
+                    delay(550)
+                    highlighted = null
+                    delay(250)
+                }
             }
         }
     }
@@ -297,7 +320,10 @@ fun ChatScreen(
     val actions = remember(rows) {
         BubbleActions(
             onReply = { m -> editingId = null; replyingToId = m.id },
-            onReact = { m, e -> scope.launch { chat.react(m.id, e); container.kickOutbox() } },
+            onReact = { m, e ->
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                scope.launch { chat.react(m.id, e); container.kickOutbox() }
+            },
             onJumpTo = jump,
             onOpenMedia = { m -> viewingId = m.id },
             onRetryMedia = { m -> scope.launch { chat.retryUpload(m.id); container.kickMedia() } },
@@ -510,6 +536,64 @@ fun ChatScreen(
                     onDismiss = { container.settings.setAskedBattery(true) },
                 )
             }
+            val update by container.updater.state.collectAsState()
+            val updateDismissed by container.updater.bannerDismissed.collectAsState()
+            AnimatedVisibility(
+                visible = (update is Updater.State.Available || update is Updater.State.Downloading) &&
+                    !updateDismissed && selectedIds.isEmpty(),
+            ) {
+                val u = update
+                Banner(
+                    text = when (u) {
+                        is Updater.State.Available -> "Nook ${u.version} is available."
+                        is Updater.State.Downloading -> "Downloading Nook ${u.version}… ${u.percent}%"
+                        else -> ""
+                    },
+                    action = if (u is Updater.State.Downloading) "Downloading…" else "Update",
+                    onAction = {
+                        if (u is Updater.State.Available) scope.launch { container.updater.downloadAndInstall(context) }
+                    },
+                    onDismiss = { container.updater.bannerDismissed.value = true },
+                )
+            }
+            // After "Pair again" with a different key: stays until they confirm the codes match.
+            val keyChanged by container.settings.keyChangeUnchecked.collectAsState()
+            var showSafetyCode by remember { mutableStateOf(false) }
+            AnimatedVisibility(visible = keyChanged && selectedIds.isEmpty()) {
+                Banner(
+                    text = "${peer.name}'s security code changed. Compare it with them, in person or on a call, " +
+                        "before you trust new messages.",
+                    action = "Compare codes",
+                    onAction = { showSafetyCode = true },
+                    onDismiss = null,
+                )
+            }
+            if (showSafetyCode) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showSafetyCode = false },
+                    title = { Text("Compare security codes") },
+                    text = {
+                        Column {
+                            Text(
+                                "${peer.name}'s phone should show exactly these digits. If they don't match, " +
+                                    "someone may be in between: don't trust the chat, and pair again in person.",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            com.arnav.nook.pairing.SafetyCode(peer.safetyCode)
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(onClick = {
+                            showSafetyCode = false
+                            container.settings.setKeyChangeUnchecked(false)
+                        }) { Text("They match") }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(onClick = { showSafetyCode = false }) { Text("Not yet") }
+                    },
+                )
+            }
             AnimatedVisibility(visible = neverHeardBack && selectedIds.isEmpty()) {
                 Banner(
                     text = "Haven't heard back yet? Make sure ${peer.name} finished pairing on their phone too.",
@@ -524,6 +608,7 @@ fun ChatScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
+                ChatWallpaper(wallpaper, wallpaperImage, dark, Modifier.matchParentSize())
                 if (loaded && rows.isEmpty()) {
                     EmptyChat(peer.name, onSayHi = { sendText(it) }, modifier = Modifier.align(Alignment.Center))
                 }
@@ -548,6 +633,7 @@ fun ChatScreen(
                                     selected = row.m.id in selectedIds,
                                     selectionMode = selectedIds.isNotEmpty(),
                                     actions = actions,
+                                    style = bubbleStyle,
                                 )
                             }
                         }
@@ -564,6 +650,7 @@ fun ChatScreen(
                 ) {
                     ReactionStrip(current = single?.myReaction) { e ->
                         val m = single ?: return@ReactionStrip
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         clearSelection()
                         scope.launch { chat.react(m.id, e); container.kickOutbox() }
                     }
@@ -668,6 +755,33 @@ fun ChatScreen(
                 onCamera = { cameraOpen = true },
                 onPickMedia = launchGallery,
                 onPickFile = { pickFile.launch(arrayOf("*/*")) },
+                onKeyboardImages = { images, keepAlive ->
+                    val replyId = replyingToId
+                    replyingToId = null
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    scope.launch {
+                        var sent = 0
+                        for (img in images) {
+                            val p = container.photos.prepareKeyboardImage(img.uri, img.mime)
+                            if (p == null) {
+                                Toast.makeText(context, "Couldn't send that sticker", Toast.LENGTH_SHORT).show()
+                                continue
+                            }
+                            val mime = if (img.mime in PhotoStore.KEEP_AS_IS) img.mime else "image/jpeg"
+                            val ok = chat.sendMedia(
+                                ChatRepository.MediaOut(
+                                    MessageEntity.KIND_PHOTO, p.jpeg, p.width, p.height,
+                                    mime = mime, thumb = p.thumb.takeIf { it.isNotEmpty() },
+                                ),
+                                caption = "", viewOnce = false, replyTo = if (sent == 0) replyId else null,
+                            )
+                            if (ok) sent++
+                        }
+                        if (sent > 0) container.kickMedia()
+                        // The keyboard's read permission lasts as long as this object does.
+                        keepAlive.hashCode()
+                    }
+                },
                 voice = voiceUi,
             )
         }
