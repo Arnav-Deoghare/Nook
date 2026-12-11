@@ -132,6 +132,32 @@ object NookIcons {
         )
     }
 
+    // Outlined versions for the message bar.
+    val AddCircleOutline: ImageVector by lazy {
+        icon(
+            "AddCircleOutline",
+            "M13,7h-2v4H7v2h4v4h2v-4h4v-2h-4V7zM12,2C6.48,2 2,6.48 2,12s4.48,10 10,10 10,-4.48 10,-10S17.52,2 12,2z" +
+                "M12,20c-4.41,0 -8,-3.59 -8,-8s3.59,-8 8,-8 8,3.59 8,8 -3.59,8 -8,8z",
+        )
+    }
+
+    val GalleryOutline: ImageVector by lazy {
+        icon(
+            "GalleryOutline",
+            "M19,5v14H5V5h14m0,-2H5c-1.1,0 -2,0.9 -2,2v14c0,1.1 0.9,2 2,2h14c1.1,0 2,-0.9 2,-2V5c0,-1.1 -0.9,-2 -2,-2z" +
+                "M14.14,11.86l-3,3.87L9,13.14 6,17h12l-3.86,-5.14z",
+        )
+    }
+
+    val MicOutline: ImageVector by lazy {
+        icon(
+            "MicOutline",
+            "M12,14c1.66,0 3,-1.34 3,-3V5c0,-1.66 -1.34,-3 -3,-3S9,3.34 9,5v6c0,1.66 1.34,3 3,3z" +
+                "M11,5c0,-0.55 0.45,-1 1,-1s1,0.45 1,1v6c0,0.55 -0.45,1 -1,1s-1,-0.45 -1,-1V5z" +
+                "M17,11c0,2.76 -2.24,5 -5,5s-5,-2.24 -5,-5H5c0,3.53 2.61,6.43 6,6.92V21h2v-3.08c3.39,-0.49 6,-3.39 6,-6.92h-2z",
+        )
+    }
+
     private fun icon(name: String, vararg paths: String): ImageVector {
         val builder = ImageVector.Builder(
             name = name,

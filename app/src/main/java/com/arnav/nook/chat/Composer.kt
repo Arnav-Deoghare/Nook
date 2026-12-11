@@ -97,6 +97,17 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.preview
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import com.arnav.nook.ui.theme.LocalBubbleColors
 import com.arnav.nook.ui.NookIcons
 import java.util.Calendar
 import kotlin.math.roundToInt
@@ -123,8 +134,8 @@ class VoiceUi(
 class KeyboardImage(val uri: Uri, val mime: String)
 
 /**
- * The message box. When it's empty, the button is a mic (hold to record a voice note); once you
- * type, it turns into Send. Camera and attach sit inside the box on the right.
+ * The message bar, Instagram-style: a round camera button, the text box, then mic (hold to record
+ * a voice note), gallery and plus. Once you type they give way to Send; hold Send to schedule.
  */
 @Composable
 fun Composer(
@@ -188,30 +199,34 @@ fun Composer(
             }
         }
 
+        // One rounded bar, Instagram-style: camera on the left, the text box, then mic, gallery and
+        // plus. Once you type, those give way to Send. While recording, the bar shows the timer.
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 8.dp)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(28.dp))
+                .padding(4.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
-            Box(Modifier.weight(1f)) {
-                if (voice.recording) {
+            if (voice.recording) {
+                Box(Modifier.weight(1f).heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
                     RecordingBar(voice, dragX)
-                } else {
+                }
+            } else {
+                CameraButton(onCamera)
+                Box(Modifier.weight(1f)) {
                     MessageField(
                         draft = draft,
                         onDraft = onDraft,
                         canSend = canSend,
                         onSend = onSend,
                         onKeyboardImages = onKeyboardImages,
-                        trailingIcon = if (editing == null) {
-                            { TrailingIcons(draft, canSend, context, onSchedule, onCamera, onPickMedia, onPickFile) }
-                        } else null,
                     )
                 }
             }
-            Spacer(Modifier.width(8.dp))
 
+            // The mic stays in the same place while it's held, so the recording gesture carries on.
             Box(contentAlignment = Alignment.BottomCenter) {
                 // "Slide up to lock" hint while holding the mic.
                 if (voice.recording && !voice.locked) {
@@ -235,16 +250,66 @@ fun Composer(
                     label = "send-mic",
                 ) { send ->
                     if (send) {
+                        val scheduling = editing == null && !voice.recording && canSend
                         SendButton(
                             enabled = canSend || (voice.recording && voice.locked),
                             editing = editing != null,
                             onClick = { if (voice.recording) voice.onSendLocked() else onSend() },
+                            // Hold Send to send it later.
+                            onLongClick = if (scheduling) { { pickDateTime(context, onSchedule) } } else null,
                         )
                     } else {
                         MicButton(voice, onDrag = { x, y -> dragX = x; dragY = y })
                     }
                 }
             }
+
+            if (!voice.recording && !showSend) {
+                IconButton(onClick = onPickMedia) {
+                    Icon(NookIcons.GalleryOutline, contentDescription = "Photo or video")
+                }
+                // A sticker button would go here once Nook has its own sticker picker.
+                AttachButton(onPickMedia, onPickFile)
+            }
+        }
+    }
+}
+
+/** The round camera button at the start of the bar, in the chat's accent gradient. */
+@Composable
+private fun CameraButton(onClick: () -> Unit) {
+    val colors = LocalBubbleColors.current
+    Box(
+        Modifier
+            .padding(4.dp)
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Brush.linearGradient(colors.mine))
+            .clickable(onClickLabel = "Open camera", onClick = onClick)
+            .semantics { contentDescription = "Camera" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(NookIcons.Camera, contentDescription = null, tint = colors.onMine, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** The plus: photo or video, or any file. */
+@Composable
+private fun AttachButton(onPickMedia: () -> Unit, onPickFile: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { open = true }) { Icon(NookIcons.AddCircleOutline, contentDescription = "Attach") }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(
+                text = { Text("Photo or video") },
+                leadingIcon = { Icon(NookIcons.Gallery, null) },
+                onClick = { open = false; onPickMedia() },
+            )
+            DropdownMenuItem(
+                text = { Text("File") },
+                leadingIcon = { Icon(NookIcons.File, null) },
+                onClick = { open = false; onPickFile() },
+            )
         }
     }
 }
@@ -262,7 +327,6 @@ private fun MessageField(
     canSend: Boolean,
     onSend: () -> Unit,
     onKeyboardImages: (List<KeyboardImage>, Any) -> Unit,
-    trailingIcon: (@Composable () -> Unit)?,
 ) {
     val context = LocalContext.current
     val state = rememberTextFieldState(draft)
@@ -317,14 +381,14 @@ private fun MessageField(
         focusedIndicatorColor = Color.Transparent,
         unfocusedIndicatorColor = Color.Transparent,
         disabledIndicatorColor = Color.Transparent,
-        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
     )
     BasicTextField(
         state = state,
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
+            .heightIn(min = 48.dp)
             .contentReceiver(receiver),
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
         keyboardOptions = KeyboardOptions(
@@ -343,71 +407,44 @@ private fun MessageField(
                 singleLine = false,
                 visualTransformation = VisualTransformation.None,
                 interactionSource = interaction,
-                placeholder = { Text("Message") },
-                trailingIcon = trailingIcon,
-                shape = RoundedCornerShape(26.dp),
+                placeholder = { Text("Message...") },
+                shape = RoundedCornerShape(24.dp),
                 colors = colors,
+                contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(start = 10.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
             )
         },
     )
 }
 
 @Composable
-private fun TrailingIcons(
-    draft: String,
-    canSend: Boolean,
-    context: Context,
-    onSchedule: (Long) -> Unit,
-    onCamera: () -> Unit,
-    onPickMedia: () -> Unit,
-    onPickFile: () -> Unit,
-) {
-    var attach by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        if (draft.isNotBlank() && canSend) {
-            IconButton(onClick = { pickDateTime(context, onSchedule) }) {
-                Icon(NookIcons.Clock, contentDescription = "Schedule")
-            }
-        }
-        Box {
-            IconButton(onClick = { attach = true }) { Icon(NookIcons.Attach, contentDescription = "Attach") }
-            DropdownMenu(expanded = attach, onDismissRequest = { attach = false }) {
-                DropdownMenuItem(
-                    text = { Text("Photo or video") },
-                    leadingIcon = { Icon(NookIcons.Gallery, null) },
-                    onClick = { attach = false; onPickMedia() },
-                )
-                DropdownMenuItem(
-                    text = { Text("File") },
-                    leadingIcon = { Icon(NookIcons.File, null) },
-                    onClick = { attach = false; onPickFile() },
-                )
-            }
-        }
-        if (draft.isBlank()) {
-            IconButton(onClick = onCamera) { Icon(NookIcons.Camera, contentDescription = "Camera") }
-        }
-    }
-}
-
-@Composable
-private fun SendButton(enabled: Boolean, editing: Boolean, onClick: () -> Unit) {
+private fun SendButton(enabled: Boolean, editing: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+    val colors = LocalBubbleColors.current
     val scale by animateFloatAsState(if (enabled) 1f else 0.9f, label = "send-scale")
     val currentClick by rememberUpdatedState(onClick)
+    val currentLong by rememberUpdatedState(onLongClick)
     val currentEnabled by rememberUpdatedState(enabled)
+    // Tap gestures instead of clickable, so tapping Send doesn't take focus from the text box.
     Box(
         Modifier
-            .size(52.dp)
+            .padding(4.dp)
+            .size(40.dp)
             .graphicsLayer(scaleX = scale, scaleY = scale)
+            .clip(CircleShape)
             .background(
-                if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-                CircleShape,
+                if (enabled) Brush.linearGradient(colors.mine)
+                else SolidColor(MaterialTheme.colorScheme.surfaceVariant),
             )
             .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown()
-                    val up = waitForUpOrCancellation()
-                    if (up != null && currentEnabled) currentClick()
+                detectTapGestures(
+                    onTap = { if (currentEnabled) currentClick() },
+                    onLongPress = { if (currentEnabled) currentLong?.invoke() },
+                )
+            }
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                onClick(label = if (editing) "Save edit" else "Send") { if (currentEnabled) currentClick(); true }
+                if (onLongClick != null) {
+                    onLongClick(label = "Schedule message") { currentLong?.invoke(); true }
                 }
             },
         contentAlignment = Alignment.Center,
@@ -415,7 +452,8 @@ private fun SendButton(enabled: Boolean, editing: Boolean, onClick: () -> Unit) 
         Icon(
             if (editing) Icons.Filled.Check else Icons.AutoMirrored.Filled.Send,
             contentDescription = if (editing) "Save edit" else "Send",
-            tint = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = if (enabled) colors.onMine else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp),
         )
     }
 }
@@ -432,9 +470,9 @@ private fun MicButton(voice: VoiceUi, onDrag: (Float, Float) -> Unit) {
     )
     Box(
         Modifier
-            .size(52.dp)
+            .size(48.dp)
             .graphicsLayer(scaleX = grow, scaleY = grow)
-            .background(MaterialTheme.colorScheme.primary, CircleShape)
+            .background(if (voice.recording) MaterialTheme.colorScheme.primary else Color.Transparent, CircleShape)
             .pointerInput(Unit) {
                 val cancelPx = 110.dp.toPx()
                 val lockPx = 90.dp.toPx()
@@ -471,7 +509,11 @@ private fun MicButton(voice: VoiceUi, onDrag: (Float, Float) -> Unit) {
             },
         contentAlignment = Alignment.Center,
     ) {
-        Icon(NookIcons.Mic, contentDescription = "Hold to record a voice note", tint = MaterialTheme.colorScheme.onPrimary)
+        Icon(
+            if (voice.recording) NookIcons.Mic else NookIcons.MicOutline,
+            contentDescription = "Hold to record a voice note",
+            tint = if (voice.recording) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
@@ -487,9 +529,8 @@ private fun RecordingBar(voice: VoiceUi, dragX: Float) {
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(26.dp))
-            .padding(horizontal = 16.dp),
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (voice.locked) {
