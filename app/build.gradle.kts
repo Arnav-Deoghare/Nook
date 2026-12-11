@@ -22,13 +22,13 @@ android {
         applicationId = "com.arnav.nook"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1-alpha.1"
 
         // GitHub repository whose Releases Nook checks for updates, as "owner/repo" (must be public).
         // Leave empty to turn update checks off. dev.bat's release options bump versionCode and
         // versionName (1.0.1-alpha.1, 1.0.1-alpha.2, then 1.0.1) and build the signed APK to attach.
-        buildConfigField("String", "UPDATE_REPO", "\"\"")
+        buildConfigField("String", "UPDATE_REPO", "\"Arnav-Deoghare/Nook\"")
     }
 
     signingConfigs {
