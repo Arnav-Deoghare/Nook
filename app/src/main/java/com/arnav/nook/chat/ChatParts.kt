@@ -64,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,7 +90,9 @@ fun ChatTopBar(
     onSettings: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+    // Flat header on the page colour with a thin line under it.
+    Surface(color = MaterialTheme.colorScheme.background) {
+      Column {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -97,21 +100,10 @@ fun ChatTopBar(
                 .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier
-                    .size(40.dp)
-                    .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    name.take(1).uppercase(),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    style = MaterialTheme.typography.titleMedium,
-                )
-            }
+            PeerAvatar(name, 40.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 AnimatedContent(
                     targetState = if (typing) "\u0000typing" else status,
                     transitionSpec = {
@@ -161,6 +153,8 @@ fun ChatTopBar(
                 }
             }
         }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+      }
     }
 }
 
@@ -255,11 +249,11 @@ fun SelectionBar(a: SelectionActions) {
     }
 }
 
-/** Quick reactions, shown under the selection bar when exactly one message is selected. */
+/** Quick reactions, popped up above a message when it's the only one selected. */
 @Composable
 fun ReactionStrip(current: String?, onPick: (String) -> Unit) {
-    Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
-        Surface(shape = RoundedCornerShape(28.dp), tonalElevation = 6.dp, shadowElevation = 6.dp) {
+    Box(Modifier.padding(4.dp)) {
+        Surface(shape = RoundedCornerShape(28.dp), tonalElevation = 6.dp, shadowElevation = 8.dp) {
             Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                 for ((i, e) in REACTIONS.withIndex()) {
                     val chosen = current == e
@@ -432,15 +426,23 @@ fun Banner(text: String, action: String, onAction: () -> Unit, onDismiss: (() ->
     }
 }
 
+/** Small centred time between blocks of messages, e.g. "Today 18:12". */
 @Composable
 fun DayHeader(label: String) {
     Box(
         Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp),
+            .padding(top = 14.dp, bottom = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
-        DateChip(label)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.55f), RoundedCornerShape(50))
+                .padding(horizontal = 8.dp, vertical = 2.dp),
+        )
     }
 }
 

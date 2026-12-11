@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Direct Share: lets Android show the chat (their photo and name) in the top row of the share
+    sheet, like WhatsApp. The chat's conversation shortcut is published from code
+    (Notifications.publishShortcut) with the category below; this file only tells Android which
+    kinds of shared content it accepts.
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.arnav.nook.MainActivity">
+        <data android:mimeType="text/plain" />
+        <data android:mimeType="image/*" />
+        <data android:mimeType="video/*" />
+        <category android:name="com.arnav.nook.SHARE_TARGET" />
+    </share-target>
+</shortcuts>

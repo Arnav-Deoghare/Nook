@@ -37,6 +37,10 @@ class SettingsStore(context: Context) {
     private val _quietEnd = int(QUIET_END, 7 * 60)
     private val _lastUpdateCheck = long(LAST_UPDATE_CHECK, 0L)
     private val _keyChangeUnchecked = bool(KEY_CHANGE_UNCHECKED, false)
+    private val _myInstagram = str(MY_INSTAGRAM, "")
+    private val _peerInstagram = str(PEER_INSTAGRAM, "")
+    private val _profileDirty = bool(PROFILE_DIRTY, false)
+    private val _profileVersion = int(PROFILE_VERSION, 0)
 
     val dark: StateFlow<Boolean> = _dark
     val appLock: StateFlow<Boolean> = _appLock
@@ -69,6 +73,14 @@ class SettingsStore(context: Context) {
     val lastUpdateCheck: StateFlow<Long> = _lastUpdateCheck
     /** Their key changed when pairing again and nobody has confirmed comparing the new safety code yet. */
     val keyChangeUnchecked: StateFlow<Boolean> = _keyChangeUnchecked
+    /** Your Instagram username (without @), sent to the other phone with your profile photo. */
+    val myInstagram: StateFlow<String> = _myInstagram
+    /** Theirs, as their phone last sent it. */
+    val peerInstagram: StateFlow<String> = _peerInstagram
+    /** Your profile changed (or you paired) and the other phone hasn't been sent it yet. */
+    val profileDirty: StateFlow<Boolean> = _profileDirty
+    /** Bumped whenever a profile photo file changes, so the screens reload it. */
+    val profileVersion: StateFlow<Int> = _profileVersion
 
     fun setDark(v: Boolean) { _dark.value = v; prefs.edit().putBoolean(DARK, v).apply() }
     fun setAppLock(v: Boolean) { _appLock.value = v; prefs.edit().putBoolean(APP_LOCK, v).apply() }
@@ -87,6 +99,10 @@ class SettingsStore(context: Context) {
     fun setQuietStart(v: Int) { _quietStart.value = v; prefs.edit().putInt(QUIET_START, v).apply() }
     fun setQuietEnd(v: Int) { _quietEnd.value = v; prefs.edit().putInt(QUIET_END, v).apply() }
     fun setKeyChangeUnchecked(v: Boolean) { _keyChangeUnchecked.value = v; prefs.edit().putBoolean(KEY_CHANGE_UNCHECKED, v).apply() }
+    fun setMyInstagram(v: String) { _myInstagram.value = v; prefs.edit().putString(MY_INSTAGRAM, v).apply() }
+    fun setPeerInstagram(v: String) { _peerInstagram.value = v; prefs.edit().putString(PEER_INSTAGRAM, v).apply() }
+    fun setProfileDirty(v: Boolean) { _profileDirty.value = v; prefs.edit().putBoolean(PROFILE_DIRTY, v).apply() }
+    fun bumpProfileVersion() { val n = _profileVersion.value + 1; _profileVersion.value = n; prefs.edit().putInt(PROFILE_VERSION, n).apply() }
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
 
     fun setTone(v: String) {
@@ -191,6 +207,21 @@ class SettingsStore(context: Context) {
         private const val LAST_UPDATE_CHECK = "last_update_check"
         private const val RESTORE_PENDING = "restore_pending"
         private const val KEY_CHANGE_UNCHECKED = "key_change_unchecked"
+        private const val MY_INSTAGRAM = "my_instagram"
+        private const val PEER_INSTAGRAM = "peer_instagram"
+        private const val PROFILE_DIRTY = "profile_dirty"
+        private const val PROFILE_VERSION = "profile_version"
+
+        /**
+         * An Instagram username from whatever was typed or pasted: "@sam.k", "sam.k" or a profile
+         * link. Empty if it isn't a valid one (letters, digits, dots and underscores, up to 30).
+         */
+        fun cleanInstagram(input: String): String {
+            var s = input.trim()
+            Regex("""instagram\.com/([A-Za-z0-9._]+)""", RegexOption.IGNORE_CASE).find(s)?.let { s = it.groupValues[1] }
+            s = s.removePrefix("@").trim().trimEnd('/')
+            return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
+        }
         private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING)
     }
 }

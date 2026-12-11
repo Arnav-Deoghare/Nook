@@ -30,7 +30,12 @@ class Received(
     val typing: Boolean = false,
     /** Any message from them ends "typing…". */
     val stopTyping: Boolean = false,
+    /** Their profile (Instagram username and maybe a photo to fetch), when they sent it. */
+    val profile: PeerProfile? = null,
 )
+
+/** What their phone said about them: [photoUrl]/[photoKey]/[photoHash] are null when they have no photo. */
+class PeerProfile(val instagram: String, val photoUrl: String?, val photoKey: ByteArray?, val photoHash: String?)
 
 /**
  * All chat logic in one place. Every change to the ratchet state happens under one lock and inside
@@ -51,6 +56,10 @@ class Received(
  *                                        kd = kind (1 photo, 2 video, 3 voice, 4 file; missing = photo),
  *                                        n = file name, mt = type, sz = size, du = length (ms), wf = waveform
  *   {"t":"o","id"}                       I opened your view-once photo or video
+ *   {"t":"pf","ig","u"?,"k"?,"h"?}       my profile: ig = Instagram username ("" = none); u/k/h = my
+ *                                        profile photo, encrypted on the relay like a photo (missing = no photo).
+ *                                        Sent after pairing and whenever it changes. Older versions ignore
+ *                                        types they don't know, so this is safe to send to them.
  */
 class ChatRepository(private val db: NookDatabase, private val photos: PhotoStore) {
 
@@ -315,6 +324,15 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         messages.update(m.copy(starred = !m.starred))
     }
 
+    /** Queues my profile for the other phone. [photo] is (relay url, key, hash), or null for no photo. */
+    suspend fun sendProfile(instagram: String, photo: Triple<String, ByteArray, String>?): Boolean = lock.withLock {
+        db.withTransaction {
+            val json = JSONObject().put("t", "pf").put("ig", instagram)
+            if (photo != null) json.put("u", photo.first).put("k", b64(photo.second)).put("h", photo.third)
+            enqueue(json)
+        }
+    }
+
     /** Sets the disappearing timer for both phones and leaves a notice in the chat. */
     suspend fun setDisappearing(seconds: Long) {
         lock.withLock {
@@ -476,6 +494,15 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             "o" -> {
                 val m = messages.get(targetId)
                 if (m != null && m.outgoing && m.viewOnce) messages.update(m.copy(opened = true))
+            }
+            "pf" -> {
+                val ig = SettingsStore.cleanInstagram(json.optString("ig"))
+                val url = json.optString("u").takeIf { it.startsWith("https://") }
+                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
+                val ok = url != null && key != null && key.size == 32
+                return Received(
+                    profile = PeerProfile(ig, if (ok) url else null, if (ok) key else null, if (ok) json.optString("h") else null),
+                )
             }
             "ty" -> {
                 val ts = json.optLong("ts")

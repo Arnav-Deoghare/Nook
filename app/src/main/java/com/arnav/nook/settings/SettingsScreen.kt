@@ -30,6 +30,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.core.content.IntentCompat
+import com.arnav.nook.chat.Avatar
+import com.arnav.nook.chat.PeerAvatar
 import com.arnav.nook.chat.TailedBubbleShape
 import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.transport.Notifications
@@ -191,6 +193,21 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
         }
     }
 
+    // Your profile: a photo and your Instagram username, both sent to them encrypted.
+    val myPhoto by container.myPhoto.collectAsState()
+    val myInstagram by s.myInstagram.collectAsState()
+    var igDraft by remember(myInstagram) { mutableStateOf(myInstagram) }
+    val myPhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            if (container.photos.saveMyPhoto(uri)) {
+                container.profileChanged()
+            } else {
+                Toast.makeText(context, "Couldn't use that photo", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     var name by remember(peer.name) { mutableStateOf(peer.name) }
     var urlDraft by remember(relayUrl) { mutableStateOf(relayUrl) }
     var tokenDraft by remember(relayToken) { mutableStateOf(relayToken) }
@@ -261,6 +278,51 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
         ) {
             Header("Settings", onBack)
             ProfileCard(peer)
+
+            Group("Your profile") {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Avatar("", remember(myPhoto) { myPhoto?.asImageBitmap() }, 64.dp, description = "Your profile photo")
+                        Spacer(Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            TextButton(onClick = {
+                                myPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            }) { Text(if (myPhoto == null) "Add profile photo" else "Change photo") }
+                            if (myPhoto != null) {
+                                TextButton(onClick = {
+                                    container.photos.myPhotoPath.delete()
+                                    container.profileChanged()
+                                }) { Text("Remove photo") }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = igDraft,
+                        onValueChange = { igDraft = it.take(80) },
+                        label = { Text("Your Instagram username") },
+                        prefix = { Text("@") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val cleaned = SettingsStore.cleanInstagram(igDraft)
+                    AnimatedVisibility(igDraft.trim() != myInstagram && (cleaned.isNotEmpty() || igDraft.isBlank())) {
+                        TextButton(onClick = {
+                            s.setMyInstagram(cleaned)
+                            igDraft = cleaned
+                            container.profileChanged()
+                        }) { Text("Save username") }
+                    }
+                    Text(
+                        "Your photo and username go only to ${peer.name}, end-to-end encrypted. " +
+                            "Tapping your photo on their phone opens your Instagram.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
 
             Group("Contact") {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -763,23 +825,7 @@ private fun ProfileCard(peer: PeerEntity) {
             .padding(vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Box(
-            Modifier
-                .size(76.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primaryContainer)
-                    )
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                peer.name.trim().take(1).uppercase().ifBlank { "?" },
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onPrimary,
-            )
-        }
+        PeerAvatar(peer.name, 76.dp)
         Spacer(Modifier.height(10.dp))
         Text(peer.name, style = MaterialTheme.typography.titleLarge)
         Row(verticalAlignment = Alignment.CenterVertically) {

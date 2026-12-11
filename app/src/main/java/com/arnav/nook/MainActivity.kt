@@ -1,7 +1,10 @@
 package com.arnav.nook
 
 import android.graphics.Color
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import androidx.core.content.IntentCompat
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -57,6 +60,8 @@ open class MainActivity : FragmentActivity() {
             }
         }
 
+        if (savedInstanceState == null) takeShare(intent)
+
         setContent {
             val dark by container.settings.dark.collectAsState()
             val accent by container.settings.accent.collectAsState()
@@ -70,6 +75,22 @@ open class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        takeShare(intent)
+    }
+
+    /** Something shared to Nook from another app: hand it to the chat to send. */
+    private fun takeShare(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.let { cleanSharedText(it) }?.takeIf { it.isNotBlank() }
+        val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+        val mime = uri?.let { contentResolver.getType(it) } ?: intent.type
+        if (text == null && uri == null) return
+        appContainer.incomingShare.value = SharedContent(text, uri, mime)
     }
 
     override fun onStart() {
@@ -126,6 +147,16 @@ open class MainActivity : FragmentActivity() {
             BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
     }
 }
+
+/** Text, a link or a photo/video another app shared to Nook, waiting for the chat to pick it up. */
+class SharedContent(val text: String?, val uri: Uri?, val mime: String?)
+
+/**
+ * Instagram adds "?igsh=…" to shared links, which tells Instagram who shared it when the link is
+ * opened. Nook drops it (and other query parameters on Instagram links) before sending.
+ */
+fun cleanSharedText(text: String): String =
+    text.replace(Regex("""(https?://(?:www\.)?instagram\.com/[^\s?#]*)[?#]\S*""", RegexOption.IGNORE_CASE), "$1").trim()
 
 /**
  * The same chat, opened as a floating chat bubble from a message notification. Android needs a

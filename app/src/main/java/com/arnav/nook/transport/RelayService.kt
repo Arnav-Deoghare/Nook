@@ -122,6 +122,7 @@ class RelayService : Service() {
                             r.typing -> container.peerTypingUntil.value = System.currentTimeMillis() + 12_000L
                             r.stopTyping -> container.peerTypingUntil.value = 0L
                         }
+                        r.profile?.let { container.onPeerProfile(it) }
                         r.message?.let { m ->
                             if (m.hasMedia) container.kickMedia()
                             onNewMessage(m.preview())

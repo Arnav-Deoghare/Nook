@@ -214,6 +214,8 @@ fun PairingScreen(onPaired: () -> Unit, onCancel: (() -> Unit)? = null) {
                 onPair = { name ->
                     scope.launch {
                         if (container.chat.pair(name, s.peerKey)) container.settings.setKeyChangeUnchecked(true)
+                        // Send them my profile (username and photo) on the new pairing.
+                        container.profileChanged()
                         onPaired()
                     }
                 },

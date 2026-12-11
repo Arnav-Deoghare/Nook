@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -36,6 +37,8 @@ object Notifications {
     /** The chat's shortcut: long-press the app icon, the share sheet's people row, and conversation notifications. */
     private const val SHORTCUT_ID = "chat"
     private const val CATEGORY_CONVERSATION = "android.shortcut.conversation"
+    /** Matches the share-target in res/xml/shortcuts.xml, so the chat shows in the share sheet's top row. */
+    private const val CATEGORY_SHARE_TARGET = "com.arnav.nook.SHARE_TARGET"
 
     /**
      * Android fixes a channel's sound once it exists, so each new sound choice gets a fresh
@@ -96,12 +99,25 @@ object Notifications {
 
     fun updateRelay(context: Context, text: String) = post(context, RELAY_ID, relay(context, text))
 
-    /** A round letter avatar in the accent colour, for the shortcut, the notification and the chat bubble. */
+    /**
+     * Their profile photo if they sent one, otherwise a round letter avatar in the accent colour:
+     * for the shortcut (and so the share sheet), the notification and the chat bubble.
+     */
     private fun avatar(context: Context, name: String): IconCompat {
         val settings = context.appContainer.settings
         val size = 216 // adaptive icons are 108 dp with the middle 72 dp always visible
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
+        val photo = try {
+            context.appContainer.photos.peerPhotoPath.takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) }
+        } catch (_: Exception) {
+            null
+        }
+        if (photo != null) {
+            canvas.drawBitmap(photo, null, android.graphics.Rect(0, 0, size, size), Paint(Paint.FILTER_BITMAP_FLAG))
+            photo.recycle()
+            return IconCompat.createWithAdaptiveBitmap(bmp)
+        }
         canvas.drawColor(accentArgb(settings.accent.value, dark = false))
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.WHITE
@@ -128,7 +144,7 @@ object Notifications {
             .setIntent(Intent(context, MainActivity::class.java).setAction(Intent.ACTION_VIEW))
             .setLongLived(true)
             .setPerson(peerPerson(context, name, icon))
-            .setCategories(setOf(CATEGORY_CONVERSATION))
+            .setCategories(setOf(CATEGORY_CONVERSATION, CATEGORY_SHARE_TARGET))
             .build()
     }
 

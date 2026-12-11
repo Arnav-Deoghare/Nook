@@ -167,6 +167,61 @@ class PhotoStore(private val context: Context) {
         wallpaperFile.delete()
     }
 
+    // ---------------------------------------------------------------- profile photos
+
+    /** Your profile photo, and theirs as their phone sent it. Private storage, never backed up by Android. */
+    val myPhotoPath: File get() = File(context.noBackupFilesDir, "me.jpg")
+    val peerPhotoPath: File get() = File(context.noBackupFilesDir, "peer.jpg")
+
+    /**
+     * Saves a picked photo as your profile photo: cropped to a centred square, 512 px, re-encoded
+     * as JPEG so no camera metadata (like location) is kept.
+     */
+    suspend fun saveMyPhoto(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val scale = (PROFILE_EDGE * 2).toFloat() / minOf(info.size.width, info.size.height)
+                if (scale < 1f) {
+                    decoder.setTargetSize(
+                        (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                        (info.size.height * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
+            }
+            val side = minOf(bitmap.width, bitmap.height)
+            val square = Bitmap.createBitmap(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side)
+            val sized = Bitmap.createScaledBitmap(square, PROFILE_EDGE, PROFILE_EDGE, true)
+            val bytes = ByteArrayOutputStream().use { sized.compress(Bitmap.CompressFormat.JPEG, 85, it); it.toByteArray() }
+            writeAtomically(myPhotoPath, bytes)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /** Their photo, after checking it really is a small image. */
+    suspend fun savePeerPhoto(jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        if (jpeg.size > 2 * 1024 * 1024) return@withContext false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        if (bounds.outWidth !in 1..2048 || bounds.outHeight !in 1..2048) return@withContext false
+        writeAtomically(peerPhotoPath, jpeg)
+        true
+    }
+
+    suspend fun profileBitmap(file: File): Bitmap? = withContext(Dispatchers.IO) {
+        if (file.exists()) BitmapFactory.decodeFile(file.path) else null
+    }
+
+    private fun writeAtomically(target: File, bytes: ByteArray) {
+        val tmp = File(target.parentFile, target.name + ".tmp")
+        tmp.writeBytes(bytes)
+        target.delete()
+        tmp.renameTo(target)
+    }
+
     /** Where the sealed media files live; the backup copies them as they are. */
     val mediaDir: File get() = dir
 
@@ -196,6 +251,8 @@ class PhotoStore(private val context: Context) {
     fun deleteAll() {
         dir.listFiles()?.forEach { it.delete() }
         deleteWallpaper()
+        myPhotoPath.delete()
+        peerPhotoPath.delete()
         cache.evictAll()
     }
 
@@ -312,6 +369,7 @@ class PhotoStore(private val context: Context) {
         private const val MAX_EDGE = 1600
         private const val THUMB_EDGE = 24
         private const val WALLPAPER_EDGE = 1440
+        private const val PROFILE_EDGE = 512
 
         /** Formats kept byte-for-byte when they come from the keyboard. */
         val KEEP_AS_IS = setOf("image/gif", "image/webp", "image/png")

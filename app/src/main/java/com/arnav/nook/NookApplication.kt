@@ -16,6 +16,9 @@ import com.arnav.nook.data.SettingsStore
 import com.arnav.nook.data.db.NookDatabase
 import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.NtfyClient
+import com.arnav.nook.crypto.MediaCrypto
+import com.arnav.nook.data.PeerProfile
+import java.security.SecureRandom
 import com.arnav.nook.transport.RelayService
 import com.arnav.nook.transport.ScheduleReceiver
 import com.arnav.nook.transport.Updater
@@ -84,6 +87,13 @@ class AppContainer(private val app: Application) {
     /** Forces screenshot blocking on, e.g. while a view-once photo is open. */
     val forceSecure = MutableStateFlow(false)
 
+    /** Something shared to Nook from another app, until the chat takes it. */
+    val incomingShare = MutableStateFlow<SharedContent?>(null)
+
+    /** Profile photos: yours, and theirs as their phone sent it. Null shows the initial instead. */
+    val myPhoto = MutableStateFlow<Bitmap?>(null)
+    val peerPhoto = MutableStateFlow<Bitmap?>(null)
+
     /** Your own photo as the chat background, when that's the chosen wallpaper. */
     val wallpaperPhoto = MutableStateFlow<Bitmap?>(null)
 
@@ -105,6 +115,7 @@ class AppContainer(private val app: Application) {
                 chat.identity()
                 photos.clearOpenCopies()
                 loadWallpaperPhoto()
+                loadProfilePhotos()
                 chat.deleteExpired()
                 runScheduled()
             } catch (e: Exception) {
@@ -131,6 +142,71 @@ class AppContainer(private val app: Application) {
 
     suspend fun loadWallpaperPhoto() {
         wallpaperPhoto.value = if (settings.wallpaper.value == SettingsStore.WALLPAPER_PHOTO) photos.wallpaper() else null
+    }
+
+    suspend fun loadProfilePhotos() {
+        myPhoto.value = photos.profileBitmap(photos.myPhotoPath)
+        peerPhoto.value = photos.profileBitmap(photos.peerPhotoPath)
+    }
+
+    /** Marks your profile as changed so it goes to the other phone as soon as there's a connection. */
+    fun profileChanged() {
+        settings.setProfileDirty(true)
+        appScope.launch { loadProfilePhotos() }
+        kickMedia()
+    }
+
+    /**
+     * Sends your Instagram username and profile photo to the other phone. The photo is encrypted
+     * with a fresh key and put on the relay like any photo; the key travels in the encrypted message.
+     * Returns false to try again later.
+     */
+    private suspend fun syncProfile(): Boolean {
+        if (chat.currentPeer() == null) return true
+        val file = photos.myPhotoPath
+        var photo: Triple<String, ByteArray, String>? = null
+        if (file.exists()) {
+            val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val sealed = MediaCrypto.seal(key, withContext(Dispatchers.IO) { file.readBytes() })
+            when (val r = relay.uploadAttachment(sealed)) {
+                is NtfyClient.UploadResult.Ok -> photo = Triple(r.url, key, MediaCrypto.digest(sealed))
+                is NtfyClient.UploadResult.RetryLater -> return false
+                is NtfyClient.UploadResult.Failed -> photo = null
+            }
+        }
+        chat.sendProfile(settings.myInstagram.value, photo)
+        kickOutbox()
+        return true
+    }
+
+    /** Their phone sent its profile: keep the username now and fetch the photo in the background. */
+    fun onPeerProfile(p: PeerProfile) {
+        settings.setPeerInstagram(p.instagram)
+        appScope.launch {
+            val url = p.photoUrl
+            val key = p.photoKey
+            if (url == null || key == null) {
+                photos.peerPhotoPath.delete()
+            } else {
+                repeat(5) { attempt ->
+                    when (val r = relay.download(url)) {
+                        is NtfyClient.DownloadResult.Ok -> {
+                            val plain = if (p.photoHash.isNullOrBlank() || MediaCrypto.digest(r.bytes) == p.photoHash) {
+                                MediaCrypto.open(key, r.bytes)
+                            } else null
+                            if (plain != null) photos.savePeerPhoto(plain)
+                            return@repeat
+                        }
+                        is NtfyClient.DownloadResult.Gone -> return@repeat
+                        is NtfyClient.DownloadResult.RetryLater -> delay(minOf(r.seconds * 1000L, 60_000L) * (attempt + 1))
+                    }
+                }
+            }
+            settings.bumpProfileVersion()
+            loadProfilePhotos()
+            // Their new photo also goes on the chat shortcut, so the share sheet shows it.
+            chat.currentPeer()?.let { Notifications.publishShortcut(app, it.name) }
+        }
     }
 
     fun kickOutbox() {
@@ -200,6 +276,9 @@ class AppContainer(private val app: Application) {
         while (true) {
             var wait = 60_000L
             try {
+                if (settings.profileDirty.value && connection.value == Connection.CONNECTED) {
+                    if (syncProfile()) settings.setProfileDirty(false) else wait = 30_000L
+                }
                 uploads@ for (m in chat.pendingUploads()) {
                     val sealed = chat.readSealed(m)
                     if (sealed == null) {
@@ -249,7 +328,8 @@ class AppContainer(private val app: Application) {
      *
      * Inside the encryption it is a zip: manifest.json, db.key (the database passphrase),
      * nook.db and nook.db-wal (the SQLCipher files as they are, still encrypted with db.key),
-     * settings.json, wallpaper.jpg and media/<file> (already sealed, copied as they are).
+     * settings.json, wallpaper.jpg, me.jpg and peer.jpg (profile photos) and media/<file>
+     * (already sealed, copied as they are).
      */
     suspend fun backup(out: OutputStream, passphrase: CharArray) = withContext(Dispatchers.IO) {
         backupRunning.value = true
@@ -280,6 +360,8 @@ class AppContainer(private val app: Application) {
                 File(work, "nook.db-wal").takeIf { it.exists() }?.let { putFile("nook.db-wal", it) }
                 putBytes("settings.json", settings.backupJson().toByteArray())
                 photos.wallpaperPath.takeIf { it.exists() }?.let { putFile("wallpaper.jpg", it) }
+                photos.myPhotoPath.takeIf { it.exists() }?.let { putFile("me.jpg", it) }
+                photos.peerPhotoPath.takeIf { it.exists() }?.let { putFile("peer.jpg", it) }
                 photos.mediaDir.listFiles()
                     ?.filter { it.isFile && !it.name.endsWith(".tmp") }
                     ?.forEach { putFile("media/" + it.name, it) }
@@ -329,6 +411,7 @@ class AppContainer(private val app: Application) {
                         name == "nook.db" -> File(work, "nook.db").outputStream().use { zip.copyTo(it, 64 * 1024) }
                         name == "nook.db-wal" -> File(work, "nook.db-wal").outputStream().use { zip.copyTo(it, 64 * 1024) }
                         name == "wallpaper.jpg" -> File(work, "wallpaper.jpg").outputStream().use { zip.copyTo(it) }
+                        name == "me.jpg" || name == "peer.jpg" -> File(work, name).outputStream().use { zip.copyTo(it) }
                         name.startsWith("media/") && name.removePrefix("media/").matches(safeName) ->
                             File(mediaWork, name.removePrefix("media/")).outputStream().use { zip.copyTo(it, 64 * 1024) }
                     }
@@ -357,6 +440,8 @@ class AppContainer(private val app: Application) {
             mediaWork.listFiles()?.forEach { moveFile(it, File(photos.mediaDir, it.name)) }
             photos.deleteWallpaper()
             File(work, "wallpaper.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.wallpaperPath) }
+            File(work, "me.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.myPhotoPath) }
+            File(work, "peer.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.peerPhotoPath) }
             settings.restoreJson(settingsJson ?: "{}")
             Notifications.cancelAll(app)
         } finally {
@@ -383,6 +468,8 @@ class AppContainer(private val app: Application) {
         app.deleteDatabase(NookDatabase.NAME)
         photos.deleteAll()
         wallpaperPhoto.value = null
+        myPhoto.value = null
+        peerPhoto.value = null
         KeyVault.destroy(app)
         settings.clear()
         Notifications.cancelAll(app)

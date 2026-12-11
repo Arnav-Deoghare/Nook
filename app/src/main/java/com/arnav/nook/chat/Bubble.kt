@@ -3,9 +3,11 @@ package com.arnav.nook.chat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,13 +31,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,23 +50,39 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathOperation
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -68,10 +90,14 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import com.arnav.nook.appContainer
 import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.kind
 import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.preview
 import com.arnav.nook.ui.NookIcons
+import com.arnav.nook.ui.theme.LocalBubbleColors
 import com.arnav.nook.util.Format
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -104,8 +130,10 @@ fun SystemNotice(text: String) {
 }
 
 /**
- * One message. Swipe right to reply. Long-press selects it (the top bar then shows actions);
- * while anything is selected, taps select or unselect instead of opening things.
+ * One message. Swipe right to reply; swipe left (anywhere in the chat) to slide every message
+ * over and show its time. Double-tap to ❤️. Long-press selects it (the top bar then shows
+ * actions, and the reaction bar pops up above it); while anything is selected, taps select or
+ * unselect instead of opening things.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -119,40 +147,54 @@ fun Bubble(
     selected: Boolean,
     selectionMode: Boolean,
     actions: BubbleActions,
+    /** Shared by every bubble: how far the chat is swiped left to show times (0 or negative, px). */
+    reveal: Animatable<Float, AnimationVector1D>,
+    /** "Seen", "Sent"… under my newest message; null elsewhere. */
+    status: String? = null,
+    /** The reaction bar, shown above this bubble while it's the only one selected. */
+    reactionBar: (@Composable () -> Unit)? = null,
     /** 0 rounded, 1 tailed (see Settings › Appearance). */
     style: Int = 0,
 ) {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val mine = m.outgoing
+    val colors = LocalBubbleColors.current
 
-    val bg = if (mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh
-    val fg = if (mine) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val fg = if (mine) colors.onMine else colors.onTheirs
+    val bubbleBg: Modifier.(Shape) -> Modifier = { s ->
+        if (mine) background(Brush.linearGradient(colors.mine), s) else background(colors.theirs, s)
+    }
     // 1 to 3 emoji on their own, or a keyboard sticker/GIF without a caption, go without a bubble.
     val emoji = remember(m.body) { Format.emojiOnly(m.body) }
-    val bare = !m.deleted && m.replyTo == null &&
-        ((!m.hasMedia && emoji > 0) || (m.isKeyboardImage && m.body.isBlank()))
+    // An Instagram reel or post link shows as a card instead of a bubble.
+    val reel = remember(m.body, m.deleted) { if (m.deleted || m.hasMedia) null else InstagramLink.find(m.body) }
+    val bare = !m.deleted &&
+        ((!m.hasMedia && (emoji > 0 || reel != null)) || (m.isKeyboardImage && m.body.isBlank()))
     val tailed = style == 1
     val tailWidth = 8.dp
+    val big = 22.dp
+    val small = 6.dp
     val shape: Shape = when {
         tailed -> TailedBubbleShape(mine, withTail = lastInGroup, radius = 18.dp, tail = tailWidth)
-        // Bubbles in a run from the same person tuck their inner corners together; the last one gets the point.
+        // Fully rounded; bubbles in a run from the same person hug each other with smaller inner corners.
         mine -> RoundedCornerShape(
-            topStart = 18.dp,
-            topEnd = if (firstInGroup) 18.dp else 6.dp,
-            bottomStart = 18.dp,
-            bottomEnd = if (lastInGroup) 4.dp else 6.dp,
+            topStart = big,
+            topEnd = if (firstInGroup) big else small,
+            bottomStart = big,
+            bottomEnd = if (lastInGroup) big else small,
         )
         else -> RoundedCornerShape(
-            topStart = if (firstInGroup) 18.dp else 6.dp,
-            topEnd = 18.dp,
-            bottomStart = if (lastInGroup) 4.dp else 6.dp,
-            bottomEnd = 18.dp,
+            topStart = if (firstInGroup) big else small,
+            topEnd = big,
+            bottomStart = if (lastInGroup) big else small,
+            bottomEnd = big,
         )
     }
     // The tail sits in extra room on its side, so every bubble in the tailed style lines up.
-    val padStart = 12.dp + if (tailed && !mine) tailWidth else 0.dp
-    val padEnd = 12.dp + if (tailed && mine) tailWidth else 0.dp
+    val padStart = 14.dp + if (tailed && !mine) tailWidth else 0.dp
+    val padEnd = 14.dp + if (tailed && mine) tailWidth else 0.dp
     val rowTint by animateColorAsState(
         when {
             selected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
@@ -162,40 +204,51 @@ fun Bubble(
         label = "row-tint",
     )
 
-    // Swipe right to reply.
     val density = LocalDensity.current
     val trigger = with(density) { 64.dp.toPx() }
     val maxDrag = with(density) { 96.dp.toPx() }
+    val maxReveal = with(density) { 64.dp.toPx() }
     val drag = remember { Animatable(0f) }
     var armed by remember { mutableStateOf(false) }
-    val canSwipe = !m.deleted && !selectionMode
+    val canReply = !m.deleted && !selectionMode
+    val canHeart = !m.deleted && !selectionMode && m.status != MessageEntity.SCHEDULED
+    val time = Format.time(m.sentAt)
 
     Box(
         Modifier
             .fillMaxWidth()
             .background(rowTint)
             .padding(top = if (firstInGroup) 8.dp else 2.dp, bottom = 1.dp)
-            .pointerInput(m.id, canSwipe) {
-                if (!canSwipe) return@pointerInput
+            .pointerInput(m.id, canReply, selectionMode) {
+                if (selectionMode) return@pointerInput
                 detectHorizontalDragGestures(
                     onDragEnd = {
                         if (armed) actions.onReply(m)
                         armed = false
                         scope.launch { drag.animateTo(0f) }
+                        scope.launch { reveal.animateTo(0f) }
                     },
                     onDragCancel = {
                         armed = false
                         scope.launch { drag.animateTo(0f) }
+                        scope.launch { reveal.animateTo(0f) }
                     },
                 ) { change, amount ->
                     change.consume()
-                    val next = (drag.value + amount).coerceIn(0f, maxDrag)
-                    scope.launch { drag.snapTo(next) }
-                    if (!armed && next >= trigger) {
-                        armed = true
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    } else if (armed && next < trigger) {
-                        armed = false
+                    if (drag.value <= 0f && (amount < 0f || reveal.value < 0f)) {
+                        // Swipe left: slide the whole chat over to show times.
+                        val r = (reveal.value + amount).coerceIn(-maxReveal, 0f)
+                        scope.launch { reveal.snapTo(r) }
+                    } else if (canReply) {
+                        // Swipe right: reply.
+                        val next = (drag.value + amount).coerceIn(0f, maxDrag)
+                        scope.launch { drag.snapTo(next) }
+                        if (!armed && next >= trigger) {
+                            armed = true
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else if (armed && next < trigger) {
+                            armed = false
+                        }
                     }
                 }
             },
@@ -212,11 +265,23 @@ fun Bubble(
                     .alpha((drag.value / trigger).coerceIn(0f, 1f)),
             )
         }
+        if (reveal.value < -1f) {
+            Text(
+                time,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .offset { IntOffset((reveal.value + maxReveal).roundToInt(), 0) }
+                    .padding(end = 12.dp)
+                    .alpha((-reveal.value / maxReveal).coerceIn(0f, 1f)),
+            )
+        }
 
         Row(
             Modifier
                 .fillMaxWidth()
-                .offset { IntOffset(drag.value.roundToInt(), 0) }
+                .offset { IntOffset((drag.value + reveal.value).roundToInt(), 0) }
                 .padding(horizontal = 12.dp),
             horizontalArrangement = if (mine) Arrangement.End else Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
@@ -225,35 +290,52 @@ fun Bubble(
                 SelectDot(selected)
             }
             if (selectionMode && mine) Spacer(Modifier.weight(1f))
+            if (!mine) {
+                // Their avatar sits beside the last bubble of each run.
+                Box(Modifier.align(Alignment.Bottom).padding(bottom = 2.dp).size(28.dp)) {
+                    if (lastInGroup) PeerAvatar(peerName, 28.dp)
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             Column(horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
+                // A reply shows what it answers above it, as a faded bubble of its own.
+                if (m.replyTo != null && !m.deleted) {
+                    ReplyContext(quoted, peerName, mine) { if (!selectionMode) actions.onJumpTo(m.replyTo) }
+                }
                 Column(
                     Modifier
-                        .widthIn(max = 300.dp)
-                        .then(if (bare) Modifier else Modifier.background(bg, shape))
+                        .widthIn(max = 280.dp)
+                        .then(if (bare) Modifier else Modifier.bubbleBg(shape))
                         .combinedClickable(
                             onClickLabel = if (selectionMode) "Select or unselect" else null,
                             onLongClickLabel = "Select",
                             onClick = { if (selectionMode) actions.onToggleSelect(m) },
+                            onDoubleClick = if (canHeart) {
+                                { actions.onReact(m, REACTIONS[0]) }
+                            } else null,
                             onLongClick = {
                                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 actions.onToggleSelect(m)
                             },
                         )
                         .semantics {
-                            if (canSwipe) {
-                                customActions = listOf(
-                                    CustomAccessibilityAction("Reply") { actions.onReply(m); true },
-                                )
-                            }
+                            stateDescription = (if (mine) "Sent " else "Received ") + time
+                            customActions = listOfNotNull(
+                                if (canReply) CustomAccessibilityAction("Reply") { actions.onReply(m); true } else null,
+                                if (canHeart) CustomAccessibilityAction("React with ❤️") { actions.onReact(m, REACTIONS[0]); true } else null,
+                            )
                         }
                         .then(
                             if (bare) Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            else Modifier.padding(start = padStart, end = padEnd, top = 8.dp, bottom = 8.dp)
+                            else Modifier.padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp)
                         )
                 ) {
-                    if (m.replyTo != null && !m.deleted) {
-                        Quote(quoted, peerName, fg) { if (!selectionMode) actions.onJumpTo(m.replyTo) }
-                        Spacer(Modifier.height(6.dp))
+                    if (reactionBar != null) {
+                        // Pops up just above the bubble, on the sender's side.
+                        Popup(
+                            alignment = if (mine) Alignment.TopEnd else Alignment.TopStart,
+                            offset = with(density) { IntOffset(0, -64.dp.roundToPx()) },
+                        ) { reactionBar() }
                     }
                     if (m.deleted) {
                         Text(
@@ -285,7 +367,16 @@ fun Bubble(
                             }
                             if (m.body.isNotBlank()) Spacer(Modifier.height(6.dp))
                         }
-                        if (bare && emoji > 0) {
+                        if (reel != null) {
+                            ReelCard(
+                                link = reel,
+                                onOpen = { if (selectionMode) actions.onToggleSelect(m) else openInstagram(context, reel.url) },
+                                onLongPress = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    actions.onToggleSelect(m)
+                                },
+                            )
+                        } else if (bare && emoji > 0) {
                             Text(
                                 m.body.trim(),
                                 fontSize = when (emoji) { 1 -> 52.sp; 2 -> 44.sp; else -> 36.sp },
@@ -293,36 +384,38 @@ fun Bubble(
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                         } else if (!m.hasMedia || m.body.isNotBlank()) {
-                            Text(m.body, color = fg, style = MaterialTheme.typography.bodyLarge)
+                            val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
+                            val text = remember(m.body, linkColor) { linkify(m.body, linkColor) }
+                            Text(text, color = fg, style = MaterialTheme.typography.bodyLarge)
                         }
                     }
-                    // Without a bubble, the time and ticks sit on a small pill so they stay readable on any wallpaper.
-                    val metaFg = if (bare) MaterialTheme.colorScheme.onSurface else fg
-                    Row(
-                        Modifier
-                            .align(Alignment.End)
-                            .padding(top = 2.dp)
-                            .then(
-                                if (bare) Modifier
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f), RoundedCornerShape(50))
-                                    .padding(horizontal = 6.dp, vertical = 1.dp)
-                                else Modifier
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (m.starred) {
-                            Icon(Icons.Filled.Star, null, tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
-                            Spacer(Modifier.width(3.dp))
-                        }
-                        if (m.expireAt != null) {
-                            Icon(NookIcons.Clock, null, tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
-                            Spacer(Modifier.width(3.dp))
-                        }
-                        val meta = (if (m.edited && !m.deleted) "edited · " else "") + Format.time(m.sentAt)
-                        Text(meta, style = MaterialTheme.typography.labelSmall, color = metaFg.copy(alpha = 0.75f))
-                        if (mine && !m.deleted) {
-                            Spacer(Modifier.width(4.dp))
-                            Ticks(m.status, metaFg)
+                    // No time in the bubble (swipe left for it); only small marks when there's something to say.
+                    val edited = m.edited && !m.deleted
+                    if (m.starred || m.expireAt != null || edited) {
+                        val metaFg = if (bare) MaterialTheme.colorScheme.onSurface else fg
+                        Row(
+                            Modifier
+                                .align(Alignment.End)
+                                .padding(top = 2.dp)
+                                .then(
+                                    if (bare) Modifier
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f), RoundedCornerShape(50))
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                    else Modifier
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (m.starred) {
+                                Icon(Icons.Filled.Star, "Starred", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
+                                Spacer(Modifier.width(3.dp))
+                            }
+                            if (m.expireAt != null) {
+                                Icon(NookIcons.Clock, "Disappears", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
+                                Spacer(Modifier.width(3.dp))
+                            }
+                            if (edited) {
+                                Text("Edited", style = MaterialTheme.typography.labelSmall, color = metaFg.copy(alpha = 0.75f))
+                            }
                         }
                     }
                 }
@@ -355,8 +448,101 @@ fun Bubble(
                         )
                     }
                 }
+
+                if (status != null) {
+                    Text(
+                        status,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp, end = 4.dp),
+                    )
+                }
             }
         }
+    }
+}
+
+/**
+ * Their round profile photo, or their initial on the accent gradient if they haven't set one.
+ * Tapping it opens their Instagram profile (the Instagram app if installed); with no username
+ * it shows a small profile card instead.
+ */
+@Composable
+fun PeerAvatar(name: String, size: Dp, clickable: Boolean = true) {
+    val context = LocalContext.current
+    val container = context.appContainer
+    val photo by container.peerPhoto.collectAsState()
+    val instagram by container.settings.peerInstagram.collectAsState()
+    var card by remember { mutableStateOf(false) }
+    val image = remember(photo) { photo?.asImageBitmap() }
+    Avatar(
+        name = name,
+        image = image,
+        size = size,
+        modifier = if (clickable) Modifier.clickable(
+            onClickLabel = if (instagram.isNotBlank()) "Open $name's Instagram" else "Show $name's profile",
+        ) {
+            if (instagram.isNotBlank()) openInstagram(context, "https://www.instagram.com/$instagram/") else card = true
+        } else Modifier,
+    )
+    if (card) {
+        AlertDialog(
+            onDismissRequest = { card = false },
+            confirmButton = { TextButton(onClick = { card = false }) { Text("Close") } },
+            icon = { Avatar(name, image, 96.dp) },
+            title = { Text(name) },
+            text = { Text("$name hasn't added an Instagram username in Nook yet.") },
+        )
+    }
+}
+
+/** A round photo, or the initial on the accent gradient. */
+@Composable
+fun Avatar(
+    name: String,
+    image: ImageBitmap?,
+    size: Dp,
+    modifier: Modifier = Modifier,
+    description: String = "$name's profile photo",
+) {
+    val colors = LocalBubbleColors.current
+    Box(
+        modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Brush.linearGradient(colors.mine), CircleShape)
+            .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (image != null) {
+            Image(image, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
+        } else if (name.isBlank()) {
+            Icon(Icons.Filled.Person, null, tint = colors.onMine, modifier = Modifier.size(size * 0.55f))
+        } else {
+            Text(
+                name.trim().take(1).uppercase(),
+                color = colors.onMine,
+                fontSize = (size.value * 0.42f).sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
+/**
+ * Opens an Instagram link: Android hands instagram.com links to the Instagram app when it's
+ * installed, otherwise the browser. Tracking parameters (like igsh, which says who shared it)
+ * are dropped first.
+ */
+fun openInstagram(context: android.content.Context, url: String) {
+    val clean = url.substringBefore('?').substringBefore('#')
+    try {
+        context.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(clean))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    } catch (e: android.content.ActivityNotFoundException) {
+        android.widget.Toast.makeText(context, "No app can open Instagram links", android.widget.Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -376,64 +562,236 @@ private fun SelectDot(selected: Boolean) {
     }
 }
 
+
+/**
+ * Above a reply: a small caption ("You replied to Sam") and the message it answers as a faded
+ * bubble of its own, with a thin bar on the outer edge. Tapping it jumps to the original.
+ */
 @Composable
-private fun Quote(quoted: MessageEntity?, peerName: String, fg: Color, onClick: () -> Unit) {
-    val author = when {
-        quoted == null -> ""
-        quoted.outgoing -> "You"
-        else -> peerName
+private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean, onClick: () -> Unit) {
+    val colors = LocalBubbleColors.current
+    val caption = when {
+        quoted == null -> if (mine) "You replied" else "$peerName replied"
+        mine && quoted.outgoing -> "Replied to yourself"
+        mine -> "You replied to $peerName"
+        quoted.outgoing -> "$peerName replied to you"
+        else -> "$peerName replied to themselves"
     }
-    val text = when {
-        quoted == null -> "Original message not available"
-        quoted.deleted -> "Message deleted"
-        else -> quoted.preview()
+    val unavailable = quoted == null || quoted.deleted
+    val text = if (unavailable) "Message unavailable" else quoted!!.preview()
+    val container = LocalContext.current.appContainer
+    val thumb = remember(quoted?.id, quoted?.thumb) {
+        quoted?.takeIf {
+            !it.deleted && !it.viewOnce && (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
+        }?.let { container.photos.thumbBitmap(it.thumb)?.asImageBitmap() }
     }
-    Row(
-        Modifier
-            .height(IntrinsicSize.Min)
-            .background(fg.copy(alpha = 0.08f), RoundedCornerShape(8.dp))
-            .clickable(enabled = quoted != null, onClick = onClick)
-            .padding(end = 8.dp)
+    val quoteShape = RoundedCornerShape(18.dp)
+    val quoteFg = if (quoted?.outgoing == true) colors.onMine else colors.onTheirs
+
+    Column(
+        horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
+        modifier = Modifier
+            .padding(bottom = 2.dp)
+            .clearAndSetSemantics {
+                contentDescription = "$caption. Reply to: $text"
+                if (!unavailable) onClick(label = "Show original") { onClick(); true }
+            },
     ) {
-        Box(
-            Modifier
-                .width(3.dp)
-                .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp))
-        )
-        Column(Modifier.padding(start = 8.dp, top = 4.dp, bottom = 4.dp)) {
-            if (author.isNotEmpty()) {
-                Text(author, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 4.dp)) {
+            Icon(NookIcons.Reply, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(caption, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(3.dp))
+        Row(Modifier.height(IntrinsicSize.Min)) {
+            val bar = @Composable {
+                Box(
+                    Modifier
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.5f), RoundedCornerShape(2.dp))
+                )
             }
-            Text(
-                text,
-                style = MaterialTheme.typography.bodySmall,
-                color = fg.copy(alpha = 0.75f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!mine) { bar(); Spacer(Modifier.width(6.dp)) }
+            Box(
+                Modifier
+                    .widthIn(max = 240.dp)
+                    .alpha(0.6f)
+                    .clip(quoteShape)
+                    .then(
+                        when {
+                            thumb != null -> Modifier
+                            quoted?.outgoing == true -> Modifier.background(Brush.linearGradient(colors.mine), quoteShape)
+                            else -> Modifier.background(colors.theirs, quoteShape)
+                        }
+                    )
+                    .clickable(enabled = !unavailable, onClick = onClick),
+            ) {
+                if (thumb != null) {
+                    Image(
+                        thumb,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(width = 88.dp, height = 110.dp),
+                    )
+                } else {
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontStyle = if (unavailable) FontStyle.Italic else null,
+                        color = quoteFg,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
+            }
+            if (mine) { Spacer(Modifier.width(6.dp)); bar() }
         }
     }
 }
 
-/** Clock while waiting, one tick once the relay has it, two coloured ticks once they've read it. */
-@Composable
-private fun Ticks(status: Int, fg: Color) {
-    val tint = if (status == MessageEntity.SEEN) MaterialTheme.colorScheme.primary else fg.copy(alpha = 0.7f)
-    val icon = when (status) {
-        MessageEntity.PENDING -> NookIcons.Clock
-        MessageEntity.SENT -> Icons.Filled.Done
-        else -> NookIcons.DoneAll
+/** An Instagram reel or post link found in a message, with whatever else the sender wrote. */
+class InstagramLink(val url: String, val kind: String, val account: String?, val caption: String) {
+    companion object {
+        private val LINK = Regex(
+            """https?://(?:www\.|m\.)?instagram\.com/(?:([A-Za-z0-9._]{1,30})/)?(reels?|p|tv)/([A-Za-z0-9_-]+)\S*""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun find(text: String): InstagramLink? {
+            val m = LINK.find(text) ?: return null
+            val kind = when (m.groupValues[2].lowercase()) {
+                "p" -> "Post"
+                "tv" -> "Video"
+                else -> "Reel"
+            }
+            val account = m.groupValues[1].takeIf { it.isNotBlank() && it.lowercase() !in setOf("reel", "reels", "p", "tv") }
+            val caption = text.removeRange(m.range).trim()
+            return InstagramLink(m.value, kind, account, caption)
+        }
     }
-    val label = when (status) {
-        MessageEntity.PENDING -> "Sending"
-        MessageEntity.SENT -> "Sent"
-        MessageEntity.SEEN -> "Read"
-        MessageEntity.SCHEDULED -> "Scheduled"
-        else -> "Sent"
-    }
-    Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(15.dp))
 }
+
+/**
+ * A shared Instagram reel or post. Nook never fetches anything from Instagram (that would tell
+ * Meta who shared what, and it needs a login anyway), so the card is drawn here: a gradient frame,
+ * a play button, the kind and account, the sender's words, and a button that opens Instagram.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ReelCard(link: InstagramLink, onOpen: () -> Unit, onLongPress: () -> Unit) {
+    val colors = LocalBubbleColors.current
+    val dark = Color(0xFF121212)
+    Column(
+        Modifier
+            .width(230.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Brush.linearGradient(colors.mine))
+            .padding(2.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(dark)
+            .combinedClickable(onClickLabel = "Watch on Instagram", onClick = onOpen, onLongClick = onLongPress)
+            .semantics(mergeDescendants = true) {
+                contentDescription = "Instagram ${link.kind.lowercase()}" +
+                    (link.account?.let { " from @$it" } ?: "") +
+                    (if (link.caption.isNotBlank()) ". ${link.caption}" else "")
+            },
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(if (link.kind == "Post") 200.dp else 280.dp)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(colors.mine.first().copy(alpha = 0.55f), colors.mine.last().copy(alpha = 0.25f), dark)
+                    )
+                ),
+        ) {
+            Row(
+                Modifier.align(Alignment.TopStart).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(link.kind, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            }
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .size(64.dp)
+                    .background(Color.White.copy(alpha = 0.18f), CircleShape)
+                    .border(1.5.dp, Color.White.copy(alpha = 0.6f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(38.dp))
+            }
+            Text(
+                link.account?.let { "@$it" } ?: "Instagram",
+                color = Color.White,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+            )
+        }
+        if (link.caption.isNotBlank()) {
+            Text(
+                link.caption,
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
+            )
+        }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(12.dp)
+                .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
+                .padding(vertical = 9.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Watch on Instagram", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+/** Makes web links, email addresses and phone numbers in a message tappable. */
+fun linkify(text: String, color: Color): AnnotatedString = buildAnnotatedString {
+    append(text)
+    val style = TextLinkStyles(SpanStyle(color = color, textDecoration = TextDecoration.Underline))
+    val taken = ArrayList<IntRange>()
+    fun add(pattern: java.util.regex.Pattern, toUrl: (String) -> String?) {
+        val m = pattern.matcher(text)
+        while (m.find()) {
+            val range = m.start() until m.end()
+            if (taken.any { it.first < range.last + 1 && range.first < it.last + 1 }) continue
+            val url = toUrl(m.group()) ?: continue
+            taken += range
+            addLink(LinkAnnotation.Url(url, style), m.start(), m.end())
+        }
+    }
+    add(android.util.Patterns.EMAIL_ADDRESS) { "mailto:$it" }
+    add(android.util.Patterns.WEB_URL) { s ->
+        when {
+            s.startsWith("http://", true) || s.startsWith("https://", true) -> s
+            s.contains('.') && !s.contains('@') -> "https://$s"
+            else -> null
+        }
+    }
+    add(android.util.Patterns.PHONE) { s -> if (s.count { it.isDigit() } >= 7) "tel:" + s.filter { it.isDigit() || it == '+' } else null }
+}
+
+/** What to write under my newest message, Instagram-style, instead of ticks. */
+fun statusLabel(status: Int): String = when (status) {
+    MessageEntity.PENDING -> "Sending…"
+    MessageEntity.SEEN -> "Seen"
+    MessageEntity.SCHEDULED -> "Scheduled"
+    else -> "Sent"
+}
+
 
 /**
  * The "tailed" bubble style: a rounded bubble with a small curved tail at the bottom corner on

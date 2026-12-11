@@ -18,10 +18,9 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -101,25 +100,26 @@ private sealed class ChatRow {
     }
 }
 
+/** A new day, or an hour or more of quiet, starts a new block with its own small time label. */
+private fun newBlock(a: MessageEntity, b: MessageEntity): Boolean =
+    Format.dayKey(a.localAt) != Format.dayKey(b.localAt) || b.localAt - a.localAt >= 60 * 60 * 1000L
+
 private fun buildRows(messages: List<MessageEntity>): List<ChatRow> {
     val out = ArrayList<ChatRow>(messages.size + 8)
-    var lastDay = -1
     var dayLabel = ""
     for ((i, m) in messages.withIndex()) {
-        val day = Format.dayKey(m.localAt)
-        if (day != lastDay) {
-            dayLabel = Format.day(m.localAt)
-            out.add(ChatRow.Day(dayLabel, "day-$day"))
-            lastDay = day
+        val prev = messages.getOrNull(i - 1)
+        val next = messages.getOrNull(i + 1)
+        dayLabel = Format.day(m.localAt)
+        if (prev == null || newBlock(prev, m)) {
+            out.add(ChatRow.Day("$dayLabel ${Format.time(m.localAt)}", "ts-${m.id}"))
         }
         if (m.system) {
             out.add(ChatRow.Notice(m))
             continue
         }
-        val prev = messages.getOrNull(i - 1)
-        val next = messages.getOrNull(i + 1)
-        val first = prev == null || prev.system || prev.outgoing != m.outgoing || Format.dayKey(prev.localAt) != day
-        val last = next == null || next.system || next.outgoing != m.outgoing || Format.dayKey(next.localAt) != day
+        val first = prev == null || prev.system || prev.outgoing != m.outgoing || newBlock(prev, m)
+        val last = next == null || next.system || next.outgoing != m.outgoing || newBlock(m, next)
         out.add(ChatRow.Msg(m, first, last, dayLabel))
     }
     out.reverse()
@@ -237,6 +237,12 @@ fun ChatScreen(
     }
 
     val rows = remember(messages) { buildRows(messages) }
+    // "Seen" / "Sent" goes under my newest message, while it's the newest in the chat.
+    val statusFor = remember(messages) {
+        messages.lastOrNull { !it.system }?.takeIf { it.outgoing && !it.deleted }
+    }
+    // Swiping the chat left slides every message over to show its time.
+    val reveal = remember { Animatable(0f) }
     val listState = rememberLazyListState()
     val atBottom by remember { derivedStateOf { listState.firstVisibleItemIndex <= 1 } }
 
@@ -346,6 +352,18 @@ fun ChatScreen(
     }
     val launchGallery = {
         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+    // Something shared to Nook from another app (a reel link, text, a photo or video): ready to send.
+    val share by container.incomingShare.collectAsState()
+    LaunchedEffect(share) {
+        val s = share ?: return@LaunchedEffect
+        container.incomingShare.value = null
+        val uri = s.uri
+        val mime = s.mime.orEmpty()
+        if (uri != null && (mime.startsWith("image") || mime.startsWith("video"))) {
+            photoSource = if (mime.startsWith("video")) PhotoSource.Video(uri) else PhotoSource.Gallery(uri)
+        }
+        s.text?.let { t -> draft = if (draft.isBlank()) t else draft.trimEnd() + " " + t }
     }
     var pendingFile by remember { mutableStateOf<PickedFile?>(null) }
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -612,6 +630,16 @@ fun ChatScreen(
                 if (loaded && rows.isEmpty()) {
                     EmptyChat(peer.name, onSayHi = { sendText(it) }, modifier = Modifier.align(Alignment.Center))
                 }
+                // Quick reactions for a single selected message pop up above that bubble.
+                val single = selected.singleOrNull()
+                val reactionBar: @Composable () -> Unit = {
+                    ReactionStrip(current = single?.myReaction) { e ->
+                        val m = single ?: return@ReactionStrip
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        clearSelection()
+                        scope.launch { chat.react(m.id, e); container.kickOutbox() }
+                    }
+                }
                 LazyColumn(
                     state = listState,
                     reverseLayout = true,
@@ -633,26 +661,13 @@ fun ChatScreen(
                                     selected = row.m.id in selectedIds,
                                     selectionMode = selectedIds.isNotEmpty(),
                                     actions = actions,
+                                    reveal = reveal,
+                                    status = if (row.m.id == statusFor?.id) statusLabel(row.m.status) else null,
+                                    reactionBar = if (single != null && !single.deleted && single.id == row.m.id) reactionBar else null,
                                     style = bubbleStyle,
                                 )
                             }
                         }
-                    }
-                }
-
-                // Quick reactions for a single selected message.
-                val single = selected.singleOrNull()
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = single != null && !single.deleted,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                    modifier = Modifier.align(Alignment.TopCenter),
-                ) {
-                    ReactionStrip(current = single?.myReaction) { e ->
-                        val m = single ?: return@ReactionStrip
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        clearSelection()
-                        scope.launch { chat.react(m.id, e); container.kickOutbox() }
                     }
                 }
 
