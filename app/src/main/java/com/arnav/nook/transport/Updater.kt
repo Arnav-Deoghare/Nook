@@ -65,7 +65,8 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
 
     /**
      * Asks GitHub for recent releases and picks the highest version with an APK attached.
-     * Pre-releases count too, so alpha builds (1.0.1-alpha.2) reach phones during development.
+     * Alpha builds also take pre-releases (1.0.1-alpha.2), so testers get them; stable builds
+     * skip them, so people on a stable release are only offered stable releases.
      */
     suspend fun check(): State {
         if (repo.isBlank()) return State.NotSetUp.also { _state.value = it }
@@ -98,12 +99,15 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
     private fun parse(body: String): State {
         val releases = JSONArray(body)
         if (releases.length() == 0) return State.Failed("No releases on GitHub yet")
+        val stableOnly = splitVersion(currentVersion).second == null
         var best: State.Available? = null
         for (r in 0 until releases.length()) {
             val json = releases.getJSONObject(r)
             if (json.optBoolean("draft")) continue
             val version = json.optString("tag_name").trim().removePrefix("v").removePrefix("V")
             if (version.isBlank()) continue
+            // Stable builds only take stable releases; alpha builds take alphas and stables.
+            if (stableOnly && (json.optBoolean("prerelease") || splitVersion(version).second != null)) continue
             if (best != null && compareVersions(version, best.version) <= 0) continue
             val assets = json.optJSONArray("assets") ?: continue
             for (i in 0 until assets.length()) {

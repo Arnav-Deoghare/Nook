@@ -22,8 +22,8 @@ android {
         applicationId = "com.arnav.nook"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1-alpha.1"
+        versionCode = 3
+        versionName = "1.0.1-alpha.2"
 
         // GitHub repository whose Releases Nook checks for updates, as "owner/repo" (must be public).
         // Leave empty to turn update checks off. dev.bat's release options bump versionCode and
