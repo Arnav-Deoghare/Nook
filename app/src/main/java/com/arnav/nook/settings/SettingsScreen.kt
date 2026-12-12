@@ -42,6 +42,10 @@ import com.arnav.nook.ui.theme.WallpaperNames
 import com.arnav.nook.ui.theme.accentSwatch
 import com.arnav.nook.util.Format
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
@@ -215,22 +219,19 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     var confirmWipe by remember { mutableStateOf(false) }
     var confirmRepair by remember { mutableStateOf(false) }
     var autoDeletePicker by remember { mutableStateOf(false) }
-
-    val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                try {
-                    val text = container.chat.exportText()
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
-                    true
-                } catch (e: Exception) {
-                    false
-                }
-            }
-            Toast.makeText(context, if (ok) "Chat exported" else "Export failed", Toast.LENGTH_SHORT).show()
+    // Hidden settings (the relay server), shown after tapping the About text 7 times.
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    // Re-checked when you come back from the battery settings.
+    var batteryCheck by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, e ->
+            if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) batteryCheck++
         }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    var testBuildPrompt by remember { mutableStateOf(false) }
 
     // Backup: ask for a passphrase, then where to save, then write it on the app's own scope.
     val backupRunning by container.backupRunning.collectAsState()
@@ -382,7 +383,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 Toggle(
                     Icons.Filled.Edit,
                     "Send typing indicator",
-                    "Let them see \"typing…\". Uses more of the free relay's daily limit.",
+                    "Let them see \"typing…\"",
                     typing,
                     s::setTypingIndicator,
                 )
@@ -468,64 +469,70 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 Spacer(Modifier.height(8.dp))
             }
 
-            Group("Connection") {
-                val unrestricted = isIgnoringBattery(context)
-                Item(
-                    icon = Icons.Filled.Refresh,
-                    title = "Battery optimisation",
-                    subtitle = if (unrestricted) "Unrestricted, messages arrive instantly" else
-                        "Restricted. Tap to allow Nook to run in the background",
-                    warn = !unrestricted,
-                    onClick = { openBatterySettings(context) },
-                )
-                var relayOpen by remember { mutableStateOf(false) }
-                Item(
-                    icon = Icons.AutoMirrored.Filled.Send,
-                    title = "Relay server",
-                    subtitle = relayUrl.removePrefix("https://"),
-                    onClick = { relayOpen = !relayOpen },
-                )
-                AnimatedVisibility(relayOpen) {
-                    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                        Text(
-                            "Encrypted messages pass through this ntfy server. It can't read them. Both phones must use the same server.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = urlDraft,
-                            onValueChange = { urlDraft = it },
-                            label = { Text("Server") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedTextField(
-                            value = tokenDraft,
-                            onValueChange = { tokenDraft = it },
-                            label = { Text("Access token (optional)") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (urlDraft.trim().trimEnd('/') != relayUrl || tokenDraft.trim() != relayToken) {
-                                TextButton(onClick = {
-                                    val url = urlDraft.trim()
-                                    if (url.isNotBlank() && !url.startsWith("https://")) {
-                                        Toast.makeText(context, "Use an https:// address", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        s.setRelay(url, tokenDraft)
-                                        container.kickOutbox()
-                                    }
-                                }) { Text("Save") }
-                            }
-                            if (relayUrl != SettingsStore.DEFAULT_RELAY) {
-                                TextButton(onClick = { s.setRelay(SettingsStore.DEFAULT_RELAY, "") }) { Text("Reset to ntfy.sh") }
+            // Battery only shows when Nook is restricted. The relay server is technical (and changing
+            // it on one phone breaks the chat), so it's hidden until you tap the About text 7 times.
+            val unrestricted = remember(batteryCheck) { isIgnoringBattery(context) }
+            val showRelay = advanced || relayUrl != SettingsStore.DEFAULT_RELAY
+            if (!unrestricted || showRelay) Group("Connection") {
+                if (!unrestricted) {
+                    Item(
+                        icon = Icons.Filled.Refresh,
+                        title = "Battery optimisation",
+                        subtitle = "Restricted, so messages can arrive late. Tap to let Nook run in the background.",
+                        warn = true,
+                        onClick = { openBatterySettings(context) },
+                    )
+                }
+                if (showRelay) {
+                    var relayOpen by remember { mutableStateOf(false) }
+                    Item(
+                        icon = Icons.AutoMirrored.Filled.Send,
+                        title = "Relay server",
+                        subtitle = relayUrl.removePrefix("https://"),
+                        onClick = { relayOpen = !relayOpen },
+                    )
+                    AnimatedVisibility(relayOpen) {
+                        Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
+                            Text(
+                                "Encrypted messages pass through this ntfy server. It can't read them. Both phones must use the same server.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = urlDraft,
+                                onValueChange = { urlDraft = it },
+                                label = { Text("Server") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = tokenDraft,
+                                onValueChange = { tokenDraft = it },
+                                label = { Text("Access token (optional)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (urlDraft.trim().trimEnd('/') != relayUrl || tokenDraft.trim() != relayToken) {
+                                    TextButton(onClick = {
+                                        val url = urlDraft.trim()
+                                        if (url.isNotBlank() && !url.startsWith("https://")) {
+                                            Toast.makeText(context, "Use an https:// address", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            s.setRelay(url, tokenDraft)
+                                            container.kickOutbox()
+                                        }
+                                    }) { Text("Save") }
+                                }
+                                if (relayUrl != SettingsStore.DEFAULT_RELAY) {
+                                    TextButton(onClick = { s.setRelay(SettingsStore.DEFAULT_RELAY, "") }) { Text("Reset to ntfy.sh") }
+                                }
                             }
                         }
                     }
@@ -541,9 +548,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 ) {
                     if (!backupRunning) backupDialog = true
                 }
-                Item(Icons.Filled.Share, "Export chat", "Save a plain .txt copy, for example to your laptop. The copy isn't encrypted.") {
-                    exporter.launch("nook-chat.txt")
-                }
                 Item(Icons.Filled.Delete, "Delete all messages", "On this phone only. Stays paired.") { confirmClear = true }
                 Item(Icons.Filled.Warning, "Delete everything and unpair", "Keys, messages and settings. Can't be undone.", danger = true) {
                     confirmWipe = true
@@ -556,7 +560,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     Item(
                         icon = NookIcons.Update,
                         title = when (val u = update) {
-                            is Updater.State.Available -> "Update to ${u.version}"
+                            is Updater.State.Available -> if (u.prerelease) "Test build ${u.version}" else "Update to ${u.version}"
                             else -> "Check for updates"
                         },
                         subtitle = when (val u = update) {
@@ -574,26 +578,67 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                                 when (update) {
                                     is Updater.State.Available -> updater.downloadAndInstall(context)
                                     Updater.State.Checking, is Updater.State.Downloading -> Unit
-                                    else -> updater.check()
+                                    else -> {
+                                        val found = updater.check(includeTestBuilds = true)
+                                        if (found is Updater.State.Available && found.prerelease) testBuildPrompt = true
+                                    }
                                 }
                             }
                         },
                     )
                 }
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.Top) {
+                var taps by remember { mutableIntStateOf(0) }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            taps++
+                            if (taps >= 7 && !advanced) {
+                                advanced = true
+                                Toast.makeText(context, "Advanced settings shown", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
                     IconBadge(Icons.Filled.Info, MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(14.dp))
                     Text(
-                        "Nook ${container.updater.currentVersion}. X25519 key agreement, HKDF-SHA256, a hash ratchet for forward secrecy, " +
-                            "and AES-256-GCM per message. Messages are padded so their length is hidden. " +
-                            "The database is encrypted with SQLCipher, using a key held in the Android Keystore. " +
-                            "No accounts, no phone numbers, no Google services.",
+                        "Nook ${container.updater.currentVersion}. End-to-end encrypted. No accounts, no phone numbers.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
             Spacer(Modifier.height(32.dp))
+        }
+    }
+
+    if (testBuildPrompt) {
+        val u = container.updater.state.collectAsState().value as? Updater.State.Available
+        if (u == null || !u.prerelease) {
+            testBuildPrompt = false
+        } else {
+            AlertDialog(
+                onDismissRequest = { testBuildPrompt = false },
+                title = { Text("Test build available") },
+                text = {
+                    Text(
+                        "Nook ${u.version} is a test build with the newest changes. It may have bugs. " +
+                            "Once you're on it, you'll be offered newer test builds here and the next stable update in the chat."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        testBuildPrompt = false
+                        scope.launch { container.updater.downloadAndInstall(context) }
+                    }) { Text("Update") }
+                },
+                dismissButton = { TextButton(onClick = { testBuildPrompt = false }) { Text("Not now") } },
+            )
         }
     }
 

@@ -88,6 +88,8 @@ fun ChatTopBar(
     onSearch: () -> Unit,
     onStarred: () -> Unit,
     onSettings: () -> Unit,
+    /** Tapping their name opens the chat's photos, files and links. */
+    onOpenShared: () -> Unit = {},
 ) {
     var menu by remember { mutableStateOf(false) }
     // Flat header on the page colour with a thin line under it.
@@ -102,7 +104,11 @@ fun ChatTopBar(
         ) {
             PeerAvatar(name, 40.dp)
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clickable(onClickLabel = "Show photos, files and links", onClick = onOpenShared),
+            ) {
                 Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 AnimatedContent(
                     targetState = if (typing) "\u0000typing" else status,

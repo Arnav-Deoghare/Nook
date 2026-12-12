@@ -35,8 +35,15 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
         data object Idle : State()
         data object Checking : State()
         data object UpToDate : State()
-        data class Available(val version: String, val apkUrl: String, val sizeBytes: Long, val notes: String) : State()
-        data class Downloading(val version: String, val percent: Int) : State()
+        /** [prerelease]: a test build (1.0.3-dev.…), only ever offered from Settings, never in the chat. */
+        data class Available(
+            val version: String,
+            val apkUrl: String,
+            val sizeBytes: Long,
+            val notes: String,
+            val prerelease: Boolean = false,
+        ) : State()
+        data class Downloading(val version: String, val percent: Int, val prerelease: Boolean = false) : State()
         data class Failed(val reason: String) : State()
     }
 
@@ -65,10 +72,13 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
 
     /**
      * Asks GitHub for recent releases and picks the highest version with an APK attached.
-     * Alpha builds also take pre-releases (1.0.1-alpha.2), so testers get them; stable builds
-     * skip them, so people on a stable release are only offered stable releases.
      */
-    suspend fun check(): State {
+    /**
+     * The daily check (and the chat banner) only ever offers stable releases, on every phone.
+     * [includeTestBuilds] is for the "Check for updates" button in Settings: it also offers a
+     * test build if one is newer than both this version and the newest stable.
+     */
+    suspend fun check(includeTestBuilds: Boolean = false): State {
         if (repo.isBlank()) return State.NotSetUp.also { _state.value = it }
         _state.value = State.Checking
         val result = withContext(Dispatchers.IO) {
@@ -82,7 +92,7 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
                     when {
                         response.code == 404 -> State.Failed("Repo not found on GitHub (it must be public)")
                         !response.isSuccessful -> State.Failed("GitHub said ${response.code}")
-                        else -> parse(response.body?.string().orEmpty())
+                        else -> parse(response.body?.string().orEmpty(), includeTestBuilds)
                     }
                 }
             } catch (e: Exception) {
@@ -91,30 +101,30 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
             }
         }
         if (result !is State.Failed) settings.setLastUpdateCheck(System.currentTimeMillis())
-        if (result is State.Available) bannerDismissed.value = false
+        if (result is State.Available && !result.prerelease) bannerDismissed.value = false
         _state.value = result
         return result
     }
 
-    private fun parse(body: String): State {
+    private fun parse(body: String, includeTestBuilds: Boolean): State {
         val releases = JSONArray(body)
         if (releases.length() == 0) return State.Failed("No releases on GitHub yet")
-        val stableOnly = splitVersion(currentVersion).second == null
         var best: State.Available? = null
         for (r in 0 until releases.length()) {
             val json = releases.getJSONObject(r)
             if (json.optBoolean("draft")) continue
             val version = json.optString("tag_name").trim().removePrefix("v").removePrefix("V")
             if (version.isBlank()) continue
-            // Stable builds only take stable releases; alpha builds take alphas and stables.
-            if (stableOnly && (json.optBoolean("prerelease") || splitVersion(version).second != null)) continue
+            // Test builds (alpha, dev) are only considered when asked for from Settings.
+            val prerelease = json.optBoolean("prerelease") || splitVersion(version).second != null
+            if (prerelease && !includeTestBuilds) continue
             if (best != null && compareVersions(version, best.version) <= 0) continue
             val assets = json.optJSONArray("assets") ?: continue
             for (i in 0 until assets.length()) {
                 val a = assets.getJSONObject(i)
                 val url = a.optString("browser_download_url")
                 if (a.optString("name").endsWith(".apk", ignoreCase = true) && url.startsWith("https://")) {
-                    best = State.Available(version, url, a.optLong("size"), json.optString("body").take(600))
+                    best = State.Available(version, url, a.optLong("size"), json.optString("body").take(600), prerelease)
                     break
                 }
             }
@@ -133,7 +143,7 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
             context.startActivity(intent)
             return
         }
-        _state.value = State.Downloading(available.version, 0)
+        _state.value = State.Downloading(available.version, 0, available.prerelease)
         val file = withContext(Dispatchers.IO) { download(available) }
         if (file == null) {
             _state.value = State.Failed("Download failed. Try again later.")
@@ -167,7 +177,7 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
                                 val p = (done * 100 / total).toInt().coerceIn(0, 100)
                                 if (p != lastPercent) {
                                     lastPercent = p
-                                    _state.value = State.Downloading(update.version, p)
+                                    _state.value = State.Downloading(update.version, p, update.prerelease)
                                 }
                             }
                         }

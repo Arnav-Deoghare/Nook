@@ -745,33 +745,6 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         return messages.search(escaped)
     }
 
-    suspend fun exportText(): String {
-        val peerName = peers.get()?.name ?: "Them"
-        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
-        return buildString {
-            appendLine("Nook chat export")
-            appendLine()
-            for (m in messages.all()) {
-                append('[').append(fmt.format(java.util.Date(m.sentAt))).append("] ")
-                when {
-                    m.system -> appendLine(m.body)
-                    m.hasMedia && !m.deleted -> {
-                        append(if (m.outgoing) "Me" else peerName).append(": ").append(m.preview())
-                        if (m.kind != MessageEntity.KIND_PHOTO && m.body.isNotBlank()) append(" ").append(m.body)
-                        appendLine()
-                    }
-                    m.deleted -> append(if (m.outgoing) "Me" else peerName).appendLine(": (deleted)")
-                    else -> {
-                        append(if (m.outgoing) "Me" else peerName).append(": ")
-                        append(m.body)
-                        if (m.edited) append(" (edited)")
-                        appendLine()
-                    }
-                }
-            }
-        }
-    }
-
     private fun PeerEntity.session() = SessionState(
         sendChain = sendChain,
         sendCounter = sendCounter,

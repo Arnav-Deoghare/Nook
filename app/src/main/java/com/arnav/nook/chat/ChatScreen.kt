@@ -307,6 +307,8 @@ fun ChatScreen(
     val neverHeardBack = loaded && messages.isNotEmpty() && messages.none { !it.outgoing && !it.system }
     var showScheduled by remember { mutableStateOf(false) }
     var viewingId by rememberSaveable { mutableStateOf<String?>(null) }
+    // Photos, files and links, opened by tapping their name at the top.
+    var sharedOpen by rememberSaveable { mutableStateOf(false) }
 
     // ---------------------------------------------------------------- selection
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
@@ -537,6 +539,7 @@ fun ChatScreen(
                         disappearing = peer.disappearSeconds,
                         onSearch = onSearch,
                         onStarred = onStarred,
+                        onOpenShared = { sharedOpen = true },
                         onSettings = onOpenSettings,
                     )
                 }
@@ -557,7 +560,9 @@ fun ChatScreen(
             val update by container.updater.state.collectAsState()
             val updateDismissed by container.updater.bannerDismissed.collectAsState()
             AnimatedVisibility(
-                visible = (update is Updater.State.Available || update is Updater.State.Downloading) &&
+                // Stable updates only: test builds are offered in Settings, never here.
+                visible = ((update as? Updater.State.Available)?.prerelease == false ||
+                    (update as? Updater.State.Downloading)?.prerelease == false) &&
                     !updateDismissed && selectedIds.isEmpty(),
             ) {
                 val u = update
@@ -829,6 +834,16 @@ fun ChatScreen(
                         }
                     }
                 },
+            )
+        }
+
+        if (sharedOpen) {
+            BackHandler(enabled = viewingId == null) { sharedOpen = false }
+            MediaFilesScreen(
+                messages = messages,
+                peerName = peer.name,
+                onBack = { sharedOpen = false },
+                onOpenMedia = { m -> viewingId = m.id },
             )
         }
 

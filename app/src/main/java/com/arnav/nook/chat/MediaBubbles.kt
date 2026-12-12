@@ -224,21 +224,7 @@ private fun FileContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             .background(fg.copy(alpha = 0.08f))
             .clickable {
                 when {
-                    ready -> scope.launch {
-                        val uri = container.photos.openableUri(m)
-                        if (uri == null) {
-                            Toast.makeText(context, "Couldn't open that file", Toast.LENGTH_SHORT).show()
-                            return@launch
-                        }
-                        val view = Intent(Intent.ACTION_VIEW)
-                            .setDataAndType(uri, container.photos.mimeOf(m))
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        try {
-                            context.startActivity(Intent.createChooser(view, "Open with"))
-                        } catch (e: Exception) {
-                            Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    ready -> scope.launch { openFile(context, m) }
                     m.mediaState == MessageEntity.MEDIA_FAILED -> onRetry()
                 }
             }
@@ -300,6 +286,24 @@ private fun Pill(text: String) {
             .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp, vertical = 6.dp),
     )
+}
+
+/** Opens a received or sent file in another app ("Open with"). */
+suspend fun openFile(context: android.content.Context, m: MessageEntity) {
+    val container = context.appContainer
+    val uri = container.photos.openableUri(m)
+    if (uri == null) {
+        Toast.makeText(context, "Couldn't open that file", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val view = Intent(Intent.ACTION_VIEW)
+        .setDataAndType(uri, container.photos.mimeOf(m))
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    try {
+        context.startActivity(Intent.createChooser(view, "Open with"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "No app can open this file", Toast.LENGTH_SHORT).show()
+    }
 }
 
 fun clock(ms: Long): String {

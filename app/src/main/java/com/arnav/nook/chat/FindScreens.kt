@@ -1,5 +1,33 @@
 package com.arnav.nook.chat
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.arnav.nook.data.db.kind
+import com.arnav.nook.ui.NookIcons
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -163,4 +192,199 @@ private fun highlight(text: String, query: String?): AnnotatedString {
             start = i + q.length
         }
     }
+}
+
+/**
+ * Everything shared in the chat, opened by tapping their name at the top: photos and videos in a
+ * grid, files, and links (Instagram reels and posts included). All of it is already on this phone.
+ */
+@Composable
+fun MediaFilesScreen(
+    messages: List<MessageEntity>,
+    peerName: String,
+    onBack: () -> Unit,
+    onOpenMedia: (MessageEntity) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    val shown = remember(messages) { messages.filter { !it.deleted && !it.system }.sortedByDescending { it.sentAt } }
+    val media = remember(shown) {
+        shown.filter {
+            (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO) &&
+                !it.viewOnce && !it.isKeyboardImage
+        }
+    }
+    val files = remember(shown) { shown.filter { it.kind == MessageEntity.KIND_FILE } }
+    val links = remember(shown) {
+        shown.filter { !it.hasMedia }.flatMap { m -> findLinks(m.body).map { m to it } }
+    }
+
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                PeerAvatar(peerName, 32.dp, clickable = false)
+                Spacer(Modifier.width(10.dp))
+                Text(peerName, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            TabRow(
+                selectedTabIndex = tab,
+                containerColor = MaterialTheme.colorScheme.background,
+                contentColor = MaterialTheme.colorScheme.onBackground,
+            ) {
+                listOf("Media" to media.size, "Files" to files.size, "Links" to links.size).forEachIndexed { i, (label, n) ->
+                    Tab(
+                        selected = tab == i,
+                        onClick = { tab = i },
+                        text = { Text(if (n > 0) "$label  $n" else label) },
+                    )
+                }
+            }
+            when (tab) {
+                0 -> if (media.isEmpty()) Hint("Photos and videos you send each other show up here.") else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(104.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        gridItems(media, key = { it.id }) { m -> MediaTile(m) { onOpenMedia(m) } }
+                    }
+                }
+                1 -> if (files.isEmpty()) Hint("Files you send each other show up here.") else {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(files, key = { it.id }) { m ->
+                            SharedRow(
+                                icon = { Icon(NookIcons.File, null, tint = MaterialTheme.colorScheme.primary) },
+                                title = m.mediaName ?: "File",
+                                subtitle = listOfNotNull(
+                                    if (m.mediaSize > 0) humanSize(m.mediaSize) else null,
+                                    (if (m.outgoing) "You" else peerName) + ", " + Format.day(m.sentAt),
+                                ).joinToString("  ·  "),
+                                onClick = {
+                                    if (m.mediaState == MessageEntity.MEDIA_READY && m.mediaFile != null) {
+                                        scope.launch { openFile(context, m) }
+                                    } else {
+                                        Toast.makeText(context, "That file hasn't downloaded yet", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+                else -> if (links.isEmpty()) Hint("Links you send each other, like reels, show up here.") else {
+                    LazyColumn(Modifier.fillMaxSize()) {
+                        items(links, key = { (m, url) -> m.id + url }) { (m, url) ->
+                            val ig = remember(url) { InstagramLink.find(url) }
+                            SharedRow(
+                                icon = {
+                                    Icon(
+                                        if (ig != null) Icons.Filled.PlayArrow else Icons.Filled.Share,
+                                        null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                },
+                                title = when {
+                                    ig != null -> "Instagram ${ig.kind.lowercase()}" + (ig.account?.let { " · @$it" } ?: "")
+                                    else -> url.removePrefix("https://").removePrefix("http://").removePrefix("www.")
+                                },
+                                subtitle = (if (m.outgoing) "You" else peerName) + ", " + Format.day(m.sentAt),
+                                onClick = {
+                                    val full = if (url.startsWith("http", ignoreCase = true)) url else "https://$url"
+                                    if (ig != null) {
+                                        openInstagram(context, full)
+                                    } else {
+                                        try {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full)))
+                                        } catch (e: Exception) {
+                                            Toast.makeText(context, "No app can open this link", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
+    val container = LocalContext.current.appContainer
+    val thumb = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb)?.asImageBitmap() }
+    Box(
+        Modifier
+            .aspectRatio(1f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClickLabel = "Open", onClick = onClick)
+            .semantics {
+                contentDescription = (if (m.kind == MessageEntity.KIND_VIDEO) "Video" else "Photo") +
+                    (m.body.takeIf { it.isNotBlank() }?.let { ": $it" } ?: "")
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (thumb != null) {
+            Image(thumb, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        } else {
+            Icon(NookIcons.Gallery, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (m.kind == MessageEntity.KIND_VIDEO) {
+            Icon(
+                Icons.Filled.PlayArrow,
+                null,
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp)
+                    .size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SharedRow(icon: @Composable () -> Unit, title: String, subtitle: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(40.dp)
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), RoundedCornerShape(12.dp)),
+            contentAlignment = Alignment.Center,
+        ) { icon() }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Web links in a message (not email addresses or phone numbers). */
+private fun findLinks(text: String): List<String> {
+    if (text.isBlank()) return emptyList()
+    val out = ArrayList<String>()
+    val m = android.util.Patterns.WEB_URL.matcher(text)
+    while (m.find()) {
+        val s = m.group()
+        val before = if (m.start() > 0) text[m.start() - 1] else ' '
+        if (before == '@') continue
+        if (s.startsWith("http", ignoreCase = true) || s.contains('/') || s.startsWith("www.", ignoreCase = true)) out += s
+    }
+    return out.distinct()
 }
