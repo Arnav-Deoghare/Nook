@@ -71,7 +71,7 @@ private fun VideoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetr
         Modifier
             .width(260.dp)
             .aspectRatio(ratio)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(Color.Black)
             .clickable {
                 when (m.mediaState) {

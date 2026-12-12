@@ -58,9 +58,20 @@ android {
 
     buildTypes {
         release {
-            // R8 shrinking stays off for now: nothing can break from missing keep rules.
-            isMinifyEnabled = false
+            // R8 drops unused code and resources for a smaller APK. The libraries Nook uses
+            // (SQLCipher, Room, Tink, OkHttp, Compose, Media3) ship their own keep rules.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             signingConfig = signingConfigs.findByName("release")
+        }
+        debug {
+            // Local testing only: -PnookMinify=true shrinks a debug build the same way, so the
+            // shrunk app can be tried on a phone that has the debug build without reinstalling.
+            if (project.hasProperty("nookMinify")) {
+                isMinifyEnabled = true
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            }
         }
     }
 

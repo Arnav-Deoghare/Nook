@@ -747,7 +747,10 @@ fun ChatScreen(
                     editingId = null
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     scope.launch {
-                        val ok = if (editId != null) chat.edit(editId, text) else chat.send(text, replyId)
+                        // An Instagram reel or post goes with its preview picture and poster when
+                        // Instagram hands them out; otherwise as plain text, which shows the drawn card.
+                        val reelSent = editId == null && sendReelWithPreview(context, text, replyId)
+                        val ok = reelSent || if (editId != null) chat.edit(editId, text) else chat.send(text, replyId)
                         if (ok) {
                             container.kickOutbox()
                         } else {
@@ -929,6 +932,26 @@ fun ChatScreen(
 }
 
 /** Copies one message as-is, or several as "[time] Name: text" lines. */
+/**
+ * Sends a message holding an Instagram reel or post link as a photo of its preview, with the
+ * link (tidied, poster's username added) as the caption. False if there's no link or no preview,
+ * so the caller sends it as plain text.
+ */
+private suspend fun sendReelWithPreview(context: Context, text: String, replyTo: String?): Boolean {
+    val link = InstagramLink.find(text) ?: return false
+    val container = context.appContainer
+    val (bytes, author) = kotlinx.coroutines.withTimeoutOrNull(8_000) { InstagramLink.fetchPreview(link) } ?: return false
+    val bitmap = runCatching { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() ?: return false
+    val photo = runCatching { container.photos.prepare(bitmap) }.getOrNull()
+    bitmap.recycle()
+    if (photo == null) return false
+    val caption = text.replace(link.url, link.cleanUrl(link.account ?: author))
+    if (!container.chat.captionFits(caption)) return false
+    val ok = container.chat.sendPhoto(photo, caption, viewOnce = false, replyTo = replyTo)
+    if (ok) container.kickMedia()
+    return ok
+}
+
 private fun copyMessages(context: Context, list: List<MessageEntity>, peerName: String) {
     val usable = list.filter { !it.deleted && it.body.isNotBlank() }
     if (usable.isEmpty()) return

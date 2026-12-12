@@ -464,7 +464,7 @@ fun PhotoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () ->
             .widthIn(max = 260.dp)
             .width(260.dp)
             .aspectRatio(ratio)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(fg.copy(alpha = 0.1f))
             .clickable {
                 when (m.mediaState) {

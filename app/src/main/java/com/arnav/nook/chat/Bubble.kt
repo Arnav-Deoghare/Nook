@@ -8,6 +8,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -169,9 +171,17 @@ fun Bubble(
     // 1 to 3 emoji on their own, or a keyboard sticker/GIF without a caption, go without a bubble.
     val emoji = remember(m.body) { Format.emojiOnly(m.body) }
     // An Instagram reel or post link shows as a card instead of a bubble.
-    val reel = remember(m.body, m.deleted) { if (m.deleted || m.hasMedia) null else InstagramLink.find(m.body) }
+    // A reel sent with its preview picture arrives as a photo with the link as its caption.
+    val reel = remember(m.body, m.deleted, m.kind, m.viewOnce) {
+        val reelPhoto = m.kind == MessageEntity.KIND_PHOTO && !m.viewOnce && !m.isKeyboardImage
+        if (m.deleted || (m.hasMedia && !reelPhoto)) null else InstagramLink.find(m.body)
+    }
+    // Ordinary photos and videos sit edge to edge, Instagram-style: no bubble around them, and any
+    // caption gets its own bubble below. View-once ones keep their bubble.
+    val bareMedia = !m.deleted && !m.viewOnce && !m.isKeyboardImage &&
+        (m.kind == MessageEntity.KIND_PHOTO || m.kind == MessageEntity.KIND_VIDEO)
     val bare = !m.deleted &&
-        ((!m.hasMedia && (emoji > 0 || reel != null)) || (m.isKeyboardImage && m.body.isBlank()))
+        ((!m.hasMedia && (emoji > 0 || reel != null)) || (m.isKeyboardImage && m.body.isBlank()) || bareMedia)
     val tailed = style == 1
     val tailWidth = 8.dp
     val big = 22.dp
@@ -326,7 +336,8 @@ fun Bubble(
                             )
                         }
                         .then(
-                            if (bare) Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                            if (bareMedia) Modifier
+                            else if (bare) Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                             else Modifier.padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp)
                         )
                 ) {
@@ -345,7 +356,7 @@ fun Bubble(
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     } else {
-                        if (m.hasMedia) {
+                        if (m.hasMedia && reel == null) {
                             Box {
                                 MediaContent(
                                     m = m,
@@ -365,12 +376,19 @@ fun Bubble(
                                     )
                                 }
                             }
-                            if (m.body.isNotBlank()) Spacer(Modifier.height(6.dp))
+                            if (m.body.isNotBlank()) Spacer(Modifier.height(if (bareMedia) 2.dp else 6.dp))
                         }
                         if (reel != null) {
                             ReelCard(
                                 link = reel,
-                                onOpen = { if (selectionMode) actions.onToggleSelect(m) else openInstagram(context, reel.url) },
+                                preview = m.takeIf { it.hasMedia },
+                                onOpen = {
+                                    when {
+                                        selectionMode -> actions.onToggleSelect(m)
+                                        m.hasMedia && m.mediaState == MessageEntity.MEDIA_FAILED -> actions.onRetryMedia(m)
+                                        else -> openInstagram(context, reel.url)
+                                    }
+                                },
                                 onLongPress = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     actions.onToggleSelect(m)
@@ -386,7 +404,19 @@ fun Bubble(
                         } else if (!m.hasMedia || m.body.isNotBlank()) {
                             val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
                             val text = remember(m.body, linkColor) { linkify(m.body, linkColor) }
-                            Text(text, color = fg, style = MaterialTheme.typography.bodyLarge)
+                            if (bareMedia) {
+                                // The caption under an edge-to-edge photo or video, in a bubble of its own.
+                                Text(
+                                    text,
+                                    color = fg,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    modifier = Modifier
+                                        .bubbleBg(shape)
+                                        .padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp),
+                                )
+                            } else {
+                                Text(text, color = fg, style = MaterialTheme.typography.bodyLarge)
+                            }
                         }
                     }
                     // No time in the bubble (swipe left for it); only small marks when there's something to say.
@@ -652,8 +682,60 @@ private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean
 }
 
 /** An Instagram reel or post link found in a message, with whatever else the sender wrote. */
-class InstagramLink(val url: String, val kind: String, val account: String?, val caption: String) {
+class InstagramLink(
+    val url: String,
+    val kind: String,
+    val account: String?,
+    val caption: String,
+    /** "reel", "p" or "tv", and the post's code, for building a clean link. */
+    val path: String = "reel",
+    val code: String = "",
+) {
+    /** The link without tracking parameters, with the poster's username in it when known. */
+    fun cleanUrl(user: String? = account): String =
+        "https://www.instagram.com/" + (user?.let { "$it/" } ?: "") + "$path/$code/"
+
     companion object {
+        private val USER = Regex("[A-Za-z0-9._]{1,30}")
+        private val CDN = Regex("""^https://[A-Za-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)/""")
+        private val previewClient by lazy {
+            okhttp3.OkHttpClient.Builder()
+                .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+        }
+
+        /**
+         * Asks Instagram's public oEmbed endpoint for a reel's or post's picture and poster, the
+         * way any link preview does. Only the sender's phone does this, once, as it sends a link
+         * they just opened in Instagram anyway; the picture then travels encrypted like any photo,
+         * so the other phone never contacts Instagram. Null if anything fails (no login, offline,
+         * private post): the link is then sent as plain text and shows the drawn card.
+         */
+        suspend fun fetchPreview(link: InstagramLink): Pair<ByteArray, String?>? =
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    val api = "https://www.instagram.com/api/v1/oembed/?url=" +
+                        java.net.URLEncoder.encode(link.cleanUrl(null), "UTF-8")
+                    val json = previewClient.newCall(okhttp3.Request.Builder().url(api).build()).execute().use { r ->
+                        if (!r.isSuccessful) return@runCatching null
+                        org.json.JSONObject(r.body?.string() ?: return@runCatching null)
+                    }
+                    val author = json.optString("author_name").takeIf { USER.matches(it) }
+                    val thumb = json.optString("thumbnail_url")
+                    if (!CDN.containsMatchIn(thumb)) return@runCatching null
+                    val bytes = previewClient.newCall(okhttp3.Request.Builder().url(thumb).build()).execute().use { r ->
+                        val body = r.body
+                        if (!r.isSuccessful || body == null || body.contentLength() > MAX_PREVIEW_BYTES) return@runCatching null
+                        body.bytes()
+                    }
+                    if (bytes.size > MAX_PREVIEW_BYTES) null else bytes to author
+                }.getOrNull()
+            }
+
+        private const val MAX_PREVIEW_BYTES = 3L * 1024 * 1024
+
         private val LINK = Regex(
             """https?://(?:www\.|m\.)?instagram\.com/(?:([A-Za-z0-9._]{1,30})/)?(reels?|p|tv)/([A-Za-z0-9_-]+)\S*""",
             RegexOption.IGNORE_CASE,
@@ -668,7 +750,8 @@ class InstagramLink(val url: String, val kind: String, val account: String?, val
             }
             val account = m.groupValues[1].takeIf { it.isNotBlank() && it.lowercase() !in setOf("reel", "reels", "p", "tv") }
             val caption = text.removeRange(m.range).trim()
-            return InstagramLink(m.value, kind, account, caption)
+            val path = when (m.groupValues[2].lowercase()) { "p" -> "p"; "tv" -> "tv"; else -> "reel" }
+            return InstagramLink(m.value, kind, account, caption, path, m.groupValues[3])
         }
     }
 }
@@ -680,9 +763,20 @@ class InstagramLink(val url: String, val kind: String, val account: String?, val
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ReelCard(link: InstagramLink, onOpen: () -> Unit, onLongPress: () -> Unit) {
+private fun ReelCard(link: InstagramLink, preview: MessageEntity?, onOpen: () -> Unit, onLongPress: () -> Unit) {
     val colors = LocalBubbleColors.current
     val dark = Color(0xFF121212)
+    // The preview picture, when the sender's phone could get one (it arrives as an encrypted photo).
+    val container = LocalContext.current.appContainer
+    val full by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, preview?.id, preview?.mediaState, preview?.mediaFile) {
+        value = if (preview != null && preview.mediaState == MessageEntity.MEDIA_READY && preview.mediaFile != null) {
+            container.photos.bitmap(preview, full = false)
+        } else {
+            null
+        }
+    }
+    val small = remember(preview?.id, preview?.thumb) { preview?.let { container.photos.thumbBitmap(it.thumb) } }
+    val picture = full ?: small
     Column(
         Modifier
             .width(230.dp)
@@ -708,6 +802,29 @@ private fun ReelCard(link: InstagramLink, onOpen: () -> Unit, onLongPress: () ->
                     )
                 ),
         ) {
+            if (picture != null) {
+                Image(
+                    picture.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                // Darkens the top and bottom so the labels stay readable on any picture.
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent, Color.Transparent, Color.Black.copy(alpha = 0.6f))
+                        )
+                    )
+                )
+            }
+            if (preview != null && (preview.mediaState == MessageEntity.MEDIA_UPLOADING || preview.mediaState == MessageEntity.MEDIA_DOWNLOADING)) {
+                CircularProgressIndicator(
+                    Modifier.align(Alignment.TopEnd).padding(12.dp).size(18.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                )
+            }
             Row(
                 Modifier.align(Alignment.TopStart).padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
