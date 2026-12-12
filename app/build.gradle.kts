@@ -23,7 +23,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = 5
-        versionName = "1.0.2"
+        versionName = "0.0.1"
         // GitHub Actions builds (see .github/workflows/release.yml) set their own version: dev builds
         // are named like 1.0.3-dev.202612112325, and every CI build gets a time-based versionCode
         // so each one installs over the last. Local builds keep the values above.
