@@ -115,8 +115,8 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
             if (json.optBoolean("draft")) continue
             val version = json.optString("tag_name").trim().removePrefix("v").removePrefix("V")
             if (version.isBlank()) continue
-            // Test builds (alpha, dev) are only considered when asked for from Settings.
-            val prerelease = json.optBoolean("prerelease") || splitVersion(version).second != null
+            // Test builds (GitHub pre-releases) are only considered when asked for from Settings.
+            val prerelease = json.optBoolean("prerelease")
             if (prerelease && !includeTestBuilds) continue
             if (best != null && compareVersions(version, best.version) <= 0) continue
             val assets = json.optJSONArray("assets") ?: continue
@@ -211,43 +211,30 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
         fun isNewer(a: String, b: String): Boolean = compareVersions(a, b) > 0
 
         /**
-         * Compares versions the semantic-versioning way: "1.2.10" by number, part by part, and a
-         * pre-release is lower than its release (1.0.1-alpha.2 < 1.0.1-alpha.10 < 1.0.1).
+         * Compares Nook versions: "0.0.1-202612121200" (stable), "0.0.1-dev.202612121130" (test
+         * build) and plain "0.0.1". The base version (0.0.1, number by number) decides first; within
+         * the same base the later timestamp (yyyyMMddHHmm) wins, whether it's a test build or not.
+         * A plain base with no timestamp is the oldest of its base. Older names like
+         * "1.0.1-alpha.2" read their last number as the timestamp.
          */
         fun compareVersions(a: String, b: String): Int {
-            val (coreA, preA) = splitVersion(a)
-            val (coreB, preB) = splitVersion(b)
-            for (i in 0 until maxOf(coreA.size, coreB.size)) {
-                val d = coreA.getOrElse(i) { 0 }.compareTo(coreB.getOrElse(i) { 0 })
+            val (baseA, timeA) = splitVersion(a)
+            val (baseB, timeB) = splitVersion(b)
+            for (i in 0 until maxOf(baseA.size, baseB.size)) {
+                val d = baseA.getOrElse(i) { 0L }.compareTo(baseB.getOrElse(i) { 0L })
                 if (d != 0) return d
             }
-            if (preA == null && preB == null) return 0
-            if (preA == null) return 1
-            if (preB == null) return -1
-            val idsA = preA.split('.')
-            val idsB = preB.split('.')
-            for (i in 0 until minOf(idsA.size, idsB.size)) {
-                val x = idsA[i]
-                val y = idsB[i]
-                val nx = x.toIntOrNull()
-                val ny = y.toIntOrNull()
-                val d = when {
-                    nx != null && ny != null -> nx.compareTo(ny)
-                    nx != null -> -1 // numbers rank below words
-                    ny != null -> 1
-                    else -> x.compareTo(y)
-                }
-                if (d != 0) return d
-            }
-            return idsA.size.compareTo(idsB.size)
+            return timeA.compareTo(timeB)
         }
 
-        private fun splitVersion(v: String): Pair<List<Int>, String?> {
+        /** The base version's numbers, and the timestamp after it (0 if there is none). */
+        private fun splitVersion(v: String): Pair<List<Long>, Long> {
             val clean = v.trim().removePrefix("v").removePrefix("V").substringBefore('+')
-            val core = clean.substringBefore('-')
-            val pre = if (clean.contains('-')) clean.substringAfter('-') else null
-            val numbers = core.split('.').map { p -> p.takeWhile { it.isDigit() }.toIntOrNull() ?: 0 }
-            return numbers to pre
+            val base = clean.substringBefore('-')
+            val suffix = if (clean.contains('-')) clean.substringAfter('-') else ""
+            val numbers = base.split('.').map { p -> p.takeWhile { it.isDigit() }.toLongOrNull() ?: 0L }
+            val time = suffix.split('.', '-').lastOrNull { it.isNotEmpty() && it.all(Char::isDigit) }?.toLongOrNull() ?: 0L
+            return numbers to time
         }
     }
 }

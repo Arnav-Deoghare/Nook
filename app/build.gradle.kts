@@ -24,15 +24,15 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "0.0.1"
-        // GitHub Actions builds (see .github/workflows/release.yml) set their own version: dev builds
-        // are named like 1.0.3-dev.202612112325, and every CI build gets a time-based versionCode
-        // so each one installs over the last. Local builds keep the values above.
+        // versionName is the base version; it only changes when you edit it. GitHub Actions builds
+        // (see .github/workflows/release.yml) add a timestamp: 0.0.1-202612121200 for stable
+        // releases from main, 0.0.1-dev.202612121130 for test builds from develop, and a
+        // time-based versionCode so each one installs over the last. Local builds keep these values.
         (project.findProperty("nookVersionName") as String?)?.let { versionName = it }
         (project.findProperty("nookVersionCode") as String?)?.toIntOrNull()?.let { versionCode = it }
 
         // GitHub repository whose Releases Nook checks for updates, as "owner/repo" (must be public).
-        // Leave empty to turn update checks off. dev.bat's release options bump versionCode and
-        // versionName (1.0.1-alpha.1, 1.0.1-alpha.2, then 1.0.1) and build the signed APK to attach.
+        // Leave empty to turn update checks off. Releases are built and published by GitHub Actions.
         buildConfigField("String", "UPDATE_REPO", "\"Arnav-Deoghare/Nook\"")
     }
 
