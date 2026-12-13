@@ -163,6 +163,16 @@ class PhotoStore(private val context: Context) {
         if (f.exists()) BitmapFactory.decodeFile(f.path) else null
     }
 
+    /** A wallpaper photo the other phone chose for the chat, after checking it really is an image. */
+    suspend fun saveSharedWallpaper(jpeg: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        if (jpeg.size > 4 * 1024 * 1024) return@withContext false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        if (bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096) return@withContext false
+        writeAtomically(wallpaperFile, jpeg)
+        true
+    }
+
     fun deleteWallpaper() {
         wallpaperFile.delete()
     }

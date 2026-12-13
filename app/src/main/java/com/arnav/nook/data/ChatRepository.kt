@@ -32,10 +32,27 @@ class Received(
     val stopTyping: Boolean = false,
     /** Their profile (Instagram username and maybe a photo to fetch), when they sent it. */
     val profile: PeerProfile? = null,
+    /** Their phone changed the chat's look, which applies to both phones. */
+    val theme: PeerTheme? = null,
 )
 
 /** What their phone said about them: [photoUrl]/[photoKey]/[photoHash] are null when they have no photo. */
 class PeerProfile(val instagram: String, val photoUrl: String?, val photoKey: ByteArray?, val photoHash: String?)
+
+/**
+ * The chat's look as one phone set it. [wallpaper] is [SettingsStore.WALLPAPER_PHOTO] with
+ * [photoUrl]/[photoKey]/[photoHash] for a photo; [at] is when it was changed (epoch millis).
+ */
+class PeerTheme(
+    val dark: Boolean,
+    val accent: Int,
+    val bubbleStyle: Int,
+    val wallpaper: Int,
+    val at: Long,
+    val photoUrl: String?,
+    val photoKey: ByteArray?,
+    val photoHash: String?,
+)
 
 /**
  * All chat logic in one place. Every change to the ratchet state happens under one lock and inside
@@ -60,6 +77,10 @@ class PeerProfile(val instagram: String, val photoUrl: String?, val photoKey: By
  *                                        profile photo, encrypted on the relay like a photo (missing = no photo).
  *                                        Sent after pairing and whenever it changes. Older versions ignore
  *                                        types they don't know, so this is safe to send to them.
+ *   {"t":"th","dk","a","bs","w","at","u"?,"k"?,"h"?}
+ *                                        the chat's look, shared by both phones: dk = dark, a = accent,
+ *                                        bs = bubble style, w = wallpaper, at = when it changed; u/k/h =
+ *                                        the wallpaper photo (encrypted on the relay) when w is a photo.
  */
 class ChatRepository(private val db: NookDatabase, private val photos: PhotoStore) {
 
@@ -333,6 +354,24 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         }
     }
 
+    /**
+     * Queues the chat's look for the other phone and leaves a notice. [photo] is the wallpaper
+     * photo as (relay url, key, hash), or null when the wallpaper isn't a photo.
+     */
+    suspend fun sendTheme(
+        dark: Boolean, accent: Int, bubbleStyle: Int, wallpaper: Int, at: Long,
+        photo: Triple<String, ByteArray, String>?,
+    ): Boolean = lock.withLock {
+        db.withTransaction {
+            val json = JSONObject().put("t", "th").put("dk", dark).put("a", accent)
+                .put("bs", bubbleStyle).put("w", wallpaper).put("at", at)
+            if (photo != null) json.put("u", photo.first).put("k", b64(photo.second)).put("h", photo.third)
+            val queued = enqueue(json)
+            if (queued) insertNotice("You changed the chat theme")
+            queued
+        }
+    }
+
     /** Sets the disappearing timer for both phones and leaves a notice in the chat. */
     suspend fun setDisappearing(seconds: Long) {
         lock.withLock {
@@ -502,6 +541,24 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 val ok = url != null && key != null && key.size == 32
                 return Received(
                     profile = PeerProfile(ig, if (ok) url else null, if (ok) key else null, if (ok) json.optString("h") else null),
+                )
+            }
+            "th" -> {
+                val url = json.optString("u").takeIf { it.startsWith("https://") }
+                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
+                val ok = url != null && key != null && key.size == 32
+                insertNotice(peer.name + " changed the chat theme")
+                return Received(
+                    theme = PeerTheme(
+                        dark = json.optBoolean("dk", true),
+                        accent = json.optInt("a", -1),
+                        bubbleStyle = json.optInt("bs", -1),
+                        wallpaper = json.optInt("w", -1),
+                        at = json.optLong("at", now),
+                        photoUrl = if (ok) url else null,
+                        photoKey = if (ok) key else null,
+                        photoHash = if (ok) json.optString("h") else null,
+                    ),
                 )
             }
             "ty" -> {

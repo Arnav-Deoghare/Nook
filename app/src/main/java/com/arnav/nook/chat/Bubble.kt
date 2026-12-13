@@ -16,6 +16,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -82,6 +83,7 @@ import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -314,7 +316,8 @@ fun Bubble(
                 }
                 Column(
                     Modifier
-                        .widthIn(max = 280.dp)
+                        // A shared reel or post has its share buttons beside it, so it gets a little more room.
+                        .widthIn(max = if (reel != null) 310.dp else 280.dp)
                         .then(if (bare) Modifier else Modifier.bubbleBg(shape))
                         .combinedClickable(
                             onClickLabel = if (selectionMode) "Select or unselect" else null,
@@ -382,6 +385,7 @@ fun Bubble(
                             ReelCard(
                                 link = reel,
                                 preview = m.takeIf { it.hasMedia },
+                                mine = mine,
                                 onOpen = {
                                     when {
                                         selectionMode -> actions.onToggleSelect(m)
@@ -389,11 +393,32 @@ fun Bubble(
                                         else -> openInstagram(context, reel.url)
                                     }
                                 },
+                                onShare = {
+                                    if (selectionMode) actions.onToggleSelect(m) else shareInstagramLink(context, reel)
+                                },
+                                onRemix = {
+                                    if (selectionMode) actions.onToggleSelect(m) else openInstagram(context, reel.url)
+                                },
                                 onLongPress = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     actions.onToggleSelect(m)
                                 },
                             )
+                            // Whatever the sender wrote with the link goes in a bubble of its own below,
+                            // as Instagram does.
+                            if (reel.caption.isNotBlank()) {
+                                val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
+                                val text = remember(reel.caption, linkColor) { linkify(reel.caption, linkColor) }
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text,
+                                    color = fg,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    modifier = Modifier
+                                        .bubbleBg(shape)
+                                        .padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp),
+                                )
+                            }
                         } else if (bare && emoji > 0) {
                             Text(
                                 m.body.trim(),
@@ -690,10 +715,20 @@ class InstagramLink(
     /** "reel", "p" or "tv", and the post's code, for building a clean link. */
     val path: String = "reel",
     val code: String = "",
+    /** The post's own caption on Instagram, when the sender's phone could get it. */
+    val postCaption: String? = null,
 ) {
-    /** The link without tracking parameters, with the poster's username in it when known. */
-    fun cleanUrl(user: String? = account): String =
-        "https://www.instagram.com/" + (user?.let { "$it/" } ?: "") + "$path/$code/"
+    /**
+     * The link without tracking parameters, with the poster's username in it when known. The
+     * post's own caption, when given, rides along after a # (Instagram never sees what follows a
+     * #, and older Nook versions just show it as part of the link).
+     */
+    fun cleanUrl(user: String? = account, postCaption: String? = null): String =
+        "https://www.instagram.com/" + (user?.let { "$it/" } ?: "") + "$path/$code/" +
+            (postCaption?.takeIf { it.isNotBlank() }?.let { "#c=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
+
+    /** What the sender's phone got from Instagram: the picture, the poster and the caption. */
+    class Preview(val picture: ByteArray, val author: String?, val caption: String?)
 
     companion object {
         private val USER = Regex("[A-Za-z0-9._]{1,30}")
@@ -706,14 +741,17 @@ class InstagramLink(
                 .build()
         }
 
+        /** Longest post caption carried with a link; the card shows two lines of it anyway. */
+        const val MAX_POST_CAPTION = 120
+
         /**
-         * Asks Instagram's public oEmbed endpoint for a reel's or post's picture and poster, the
-         * way any link preview does. Only the sender's phone does this, once, as it sends a link
-         * they just opened in Instagram anyway; the picture then travels encrypted like any photo,
-         * so the other phone never contacts Instagram. Null if anything fails (no login, offline,
-         * private post): the link is then sent as plain text and shows the drawn card.
+         * Asks Instagram's public oEmbed endpoint for a reel's or post's picture, poster and
+         * caption, the way any link preview does. Only the sender's phone does this, once, as it
+         * sends a link they just opened in Instagram anyway; the picture then travels encrypted
+         * like any photo, so the other phone never contacts Instagram. Null if anything fails (no
+         * login, offline, private post): the link is then sent as plain text and shows the drawn card.
          */
-        suspend fun fetchPreview(link: InstagramLink): Pair<ByteArray, String?>? =
+        suspend fun fetchPreview(link: InstagramLink): Preview? =
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
                     val api = "https://www.instagram.com/api/v1/oembed/?url=" +
@@ -723,6 +761,9 @@ class InstagramLink(
                         org.json.JSONObject(r.body?.string() ?: return@runCatching null)
                     }
                     val author = json.optString("author_name").takeIf { USER.matches(it) }
+                    val title = json.optString("title").replace(Regex("\\s+"), " ").trim()
+                        .takeIf { it.isNotBlank() }
+                        ?.let { if (it.length > MAX_POST_CAPTION) it.take(MAX_POST_CAPTION - 1).trimEnd() + "…" else it }
                     val thumb = json.optString("thumbnail_url")
                     if (!CDN.containsMatchIn(thumb)) return@runCatching null
                     val bytes = previewClient.newCall(okhttp3.Request.Builder().url(thumb).build()).execute().use { r ->
@@ -730,7 +771,7 @@ class InstagramLink(
                         if (!r.isSuccessful || body == null || body.contentLength() > MAX_PREVIEW_BYTES) return@runCatching null
                         body.bytes()
                     }
-                    if (bytes.size > MAX_PREVIEW_BYTES) null else bytes to author
+                    if (bytes.size > MAX_PREVIEW_BYTES) null else Preview(bytes, author, title)
                 }.getOrNull()
             }
 
@@ -751,22 +792,47 @@ class InstagramLink(
             val account = m.groupValues[1].takeIf { it.isNotBlank() && it.lowercase() !in setOf("reel", "reels", "p", "tv") }
             val caption = text.removeRange(m.range).trim()
             val path = when (m.groupValues[2].lowercase()) { "p" -> "p"; "tv" -> "tv"; else -> "reel" }
-            return InstagramLink(m.value, kind, account, caption, path, m.groupValues[3])
+            val postCaption = m.value.substringAfter("#c=", "").takeIf { it.isNotBlank() }?.let {
+                runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull()
+            }?.take(MAX_POST_CAPTION)?.takeIf { it.isNotBlank() }
+            return InstagramLink(m.value, kind, account, caption, path, m.groupValues[3], postCaption)
         }
     }
 }
 
+/** Hands a shared reel or post's link (without tracking or the carried caption) to another app. */
+fun shareInstagramLink(context: android.content.Context, link: InstagramLink) {
+    val send = android.content.Intent(android.content.Intent.ACTION_SEND)
+        .setType("text/plain")
+        .putExtra(android.content.Intent.EXTRA_TEXT, link.cleanUrl())
+    context.startActivity(
+        android.content.Intent.createChooser(send, "Share ${link.kind.lowercase()}")
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+}
+
 /**
- * A shared Instagram reel or post. Nook never fetches anything from Instagram (that would tell
- * Meta who shared what, and it needs a login anyway), so the card is drawn here: a gradient frame,
- * a play button, the kind and account, the sender's words, and a button that opens Instagram.
+ * A shared Instagram reel or post, laid out the way Instagram's DMs show them. The picture is the
+ * preview the sender's phone fetched and sent encrypted; the receiver never contacts Instagram.
+ * Without a picture, an accent-coloured placeholder stands in.
+ *
+ * A reel (or video) is a tall picture with a play button and a small reel mark in the corner.
+ * A post has a header with the poster, the picture, then "username caption" cut to two lines.
+ * A send button (share the link out of Nook) and a remix button (open it in Instagram) sit
+ * beside the card, on the side away from the sender.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ReelCard(link: InstagramLink, preview: MessageEntity?, onOpen: () -> Unit, onLongPress: () -> Unit) {
+private fun ReelCard(
+    link: InstagramLink,
+    preview: MessageEntity?,
+    mine: Boolean,
+    onOpen: () -> Unit,
+    onShare: () -> Unit,
+    onRemix: () -> Unit,
+    onLongPress: () -> Unit,
+) {
     val colors = LocalBubbleColors.current
-    val dark = Color(0xFF121212)
-    // The preview picture, when the sender's phone could get one (it arrives as an encrypted photo).
     val container = LocalContext.current.appContainer
     val full by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, preview?.id, preview?.mediaState, preview?.mediaFile) {
         value = if (preview != null && preview.mediaState == MessageEntity.MEDIA_READY && preview.mediaFile != null) {
@@ -777,30 +843,22 @@ private fun ReelCard(link: InstagramLink, preview: MessageEntity?, onOpen: () ->
     }
     val small = remember(preview?.id, preview?.thumb) { preview?.let { container.photos.thumbBitmap(it.thumb) } }
     val picture = full ?: small
-    Column(
-        Modifier
-            .width(230.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(Brush.linearGradient(colors.mine))
-            .padding(2.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(dark)
-            .combinedClickable(onClickLabel = "Watch on Instagram", onClick = onOpen, onLongClick = onLongPress)
-            .semantics(mergeDescendants = true) {
-                contentDescription = "Instagram ${link.kind.lowercase()}" +
-                    (link.account?.let { " from @$it" } ?: "") +
-                    (if (link.caption.isNotBlank()) ". ${link.caption}" else "")
-            },
-    ) {
+    val busy = preview != null &&
+        (preview.mediaState == MessageEntity.MEDIA_UPLOADING || preview.mediaState == MessageEntity.MEDIA_DOWNLOADING)
+    val isPost = link.kind == "Post"
+    val cardShape = RoundedCornerShape(20.dp)
+    val description = "Instagram ${link.kind.lowercase()}" +
+        (link.account?.let { " from @$it" } ?: "") +
+        (link.postCaption?.let { ". $it" } ?: "")
+
+    // The picture, or an accent placeholder, with the loading spinner on top.
+    val pictureBox: @Composable (Modifier) -> Unit = { mod ->
         Box(
-            Modifier
-                .fillMaxWidth()
-                .height(if (link.kind == "Post") 200.dp else 280.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(colors.mine.first().copy(alpha = 0.55f), colors.mine.last().copy(alpha = 0.25f), dark)
-                    )
-                ),
+            mod.background(
+                Brush.verticalGradient(
+                    listOf(colors.mine.first().copy(alpha = 0.55f), colors.mine.last().copy(alpha = 0.3f), Color(0xFF121212))
+                )
+            ),
         ) {
             if (picture != null) {
                 Image(
@@ -809,68 +867,130 @@ private fun ReelCard(link: InstagramLink, preview: MessageEntity?, onOpen: () ->
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-                // Darkens the top and bottom so the labels stay readable on any picture.
-                Box(
-                    Modifier.fillMaxSize().background(
-                        Brush.verticalGradient(
-                            listOf(Color.Black.copy(alpha = 0.45f), Color.Transparent, Color.Transparent, Color.Black.copy(alpha = 0.6f))
-                        )
-                    )
-                )
             }
-            if (preview != null && (preview.mediaState == MessageEntity.MEDIA_UPLOADING || preview.mediaState == MessageEntity.MEDIA_DOWNLOADING)) {
+            if (busy) {
                 CircularProgressIndicator(
                     Modifier.align(Alignment.TopEnd).padding(12.dp).size(18.dp),
                     color = Color.White,
                     strokeWidth = 2.dp,
                 )
             }
-            Row(
-                Modifier.align(Alignment.TopStart).padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(link.kind, color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            if (!isPost) {
+                // Big play button in the middle, and the small reel mark bottom left.
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.92f),
+                    modifier = Modifier.align(Alignment.Center).size(64.dp),
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(12.dp)
+                        .size(24.dp)
+                        .background(Color.White.copy(alpha = 0.92f), RoundedCornerShape(7.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Filled.PlayArrow, null, tint = Color(0xFF3A3A3A), modifier = Modifier.size(16.dp))
+                }
+                // Without a picture, say what it is and whose it is, so the card isn't blank.
+                if (picture == null) {
+                    Text(
+                        link.account?.let { "@$it" } ?: link.kind,
+                        color = Color.White,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.align(Alignment.TopStart).padding(12.dp),
+                    )
+                }
             }
-            Box(
+        }
+    }
+
+    val card: @Composable () -> Unit = {
+        if (isPost) {
+            Column(
                 Modifier
-                    .align(Alignment.Center)
-                    .size(64.dp)
-                    .background(Color.White.copy(alpha = 0.18f), CircleShape)
-                    .border(1.5.dp, Color.White.copy(alpha = 0.6f), CircleShape),
-                contentAlignment = Alignment.Center,
+                    .width(250.dp)
+                    .clip(cardShape)
+                    .background(colors.theirs)
+                    .combinedClickable(onClickLabel = "Open on Instagram", onClick = onOpen, onLongClick = onLongPress)
+                    .semantics(mergeDescendants = true) { contentDescription = description },
             ) {
-                Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(38.dp))
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Avatar(link.account ?: "Instagram", null, 32.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        link.account ?: "Instagram",
+                        color = colors.onTheirs,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                pictureBox(Modifier.fillMaxWidth().aspectRatio(4f / 5f))
+                link.postCaption?.let { text ->
+                    Text(
+                        buildAnnotatedString {
+                            link.account?.let { withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(it) }; append(" ") }
+                            append(text)
+                        },
+                        color = colors.onTheirs,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 12.dp),
+                    )
+                }
             }
-            Text(
-                link.account?.let { "@$it" } ?: "Instagram",
-                color = Color.White,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
+        } else {
+            pictureBox(
+                Modifier
+                    .width(200.dp)
+                    .height(300.dp)
+                    .clip(cardShape)
+                    .combinedClickable(onClickLabel = "Watch on Instagram", onClick = onOpen, onLongClick = onLongPress)
+                    .semantics(mergeDescendants = true) { contentDescription = description }
             )
         }
-        if (link.caption.isNotBlank()) {
-            Text(
-                link.caption,
-                color = Color.White,
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
-            )
+    }
+
+    // Round grey buttons beside the card, centred on it.
+    val buttons: @Composable () -> Unit = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((icon, label, action) in listOf(
+                Triple(NookIcons.SendOutline, "Share ${link.kind.lowercase()}", onShare),
+                Triple(NookIcons.Remix, "Remix on Instagram", onRemix),
+            )) {
+                Box(
+                    Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(colors.theirs)
+                        .clickable(onClickLabel = label, onClick = action),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(icon, contentDescription = label, tint = colors.onTheirs, modifier = Modifier.size(20.dp))
+                }
+            }
         }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(12.dp)
-                .background(Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
-                .padding(vertical = 9.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text("Watch on Instagram", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (mine) {
+            buttons()
+            Spacer(Modifier.width(8.dp))
+        }
+        card()
+        if (!mine) {
+            Spacer(Modifier.width(8.dp))
+            buttons()
         }
     }
 }

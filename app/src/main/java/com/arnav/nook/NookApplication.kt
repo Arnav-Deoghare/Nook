@@ -18,6 +18,10 @@ import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.NtfyClient
 import com.arnav.nook.crypto.MediaCrypto
 import com.arnav.nook.data.PeerProfile
+import com.arnav.nook.data.PeerTheme
+import com.arnav.nook.ui.theme.Accents
+import com.arnav.nook.ui.theme.WallpaperNames
+import kotlinx.coroutines.Job
 import java.security.SecureRandom
 import com.arnav.nook.transport.RelayService
 import com.arnav.nook.transport.ScheduleReceiver
@@ -106,6 +110,7 @@ class AppContainer(private val app: Application) {
     private val outboxKick = Channel<Unit>(Channel.CONFLATED)
     private val mediaKick = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var lastTypingSent = 0L
+    private var themeSendDelay: Job? = null
 
     init {
         Notifications.createChannels(app, settings)
@@ -209,6 +214,85 @@ class AppContainer(private val app: Application) {
         }
     }
 
+    /**
+     * You changed the chat's look in Settings: it goes to the other phone too. Waits a moment so
+     * tapping through a few colours sends only the last one.
+     */
+    fun themeChanged() {
+        settings.setThemeAt(System.currentTimeMillis())
+        settings.setThemeDirty(true)
+        themeSendDelay?.cancel()
+        themeSendDelay = appScope.launch {
+            delay(2_500L)
+            kickMedia()
+        }
+    }
+
+    /** Sends the chat's look, with the wallpaper photo encrypted on the relay if it is one. False to try later. */
+    private suspend fun syncTheme(): Boolean {
+        if (chat.currentPeer() == null) return true
+        val wallpaper = settings.wallpaper.value
+        var photo: Triple<String, ByteArray, String>? = null
+        val file = photos.wallpaperPath
+        if (wallpaper == SettingsStore.WALLPAPER_PHOTO && file.exists()) {
+            val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            val sealed = MediaCrypto.seal(key, withContext(Dispatchers.IO) { file.readBytes() })
+            when (val r = relay.uploadAttachment(sealed)) {
+                is NtfyClient.UploadResult.Ok -> photo = Triple(r.url, key, MediaCrypto.digest(sealed))
+                is NtfyClient.UploadResult.RetryLater -> return false
+                is NtfyClient.UploadResult.Failed -> photo = null
+            }
+        }
+        // Without its photo, a photo wallpaper can't be shared: they keep the wallpaper they have.
+        val sentWallpaper = if (wallpaper == SettingsStore.WALLPAPER_PHOTO && photo == null) -1 else wallpaper
+        val ok = chat.sendTheme(
+            settings.dark.value, settings.accent.value, settings.bubbleStyle.value,
+            sentWallpaper, settings.themeAt.value, photo,
+        )
+        kickOutbox()
+        return ok
+    }
+
+    /** Their phone changed the chat's look: use it here too, unless this phone changed it later. */
+    fun onPeerTheme(t: PeerTheme) {
+        if (t.at < settings.themeAt.value) return
+        settings.setThemeAt(t.at)
+        settings.setThemeDirty(false)
+        settings.setDark(t.dark)
+        if (t.accent in Accents.indices) settings.setAccent(t.accent)
+        if (t.bubbleStyle in 0..1) settings.setBubbleStyle(t.bubbleStyle)
+        when {
+            t.wallpaper in WallpaperNames.indices -> {
+                settings.setWallpaper(t.wallpaper)
+                photos.deleteWallpaper()
+                wallpaperPhoto.value = null
+            }
+            t.wallpaper == SettingsStore.WALLPAPER_PHOTO && t.photoUrl != null && t.photoKey != null -> {
+                val url = t.photoUrl
+                val key = t.photoKey
+                appScope.launch {
+                    repeat(5) { attempt ->
+                        when (val r = relay.download(url)) {
+                            is NtfyClient.DownloadResult.Ok -> {
+                                val plain = if (t.photoHash.isNullOrBlank() || MediaCrypto.digest(r.bytes) == t.photoHash) {
+                                    MediaCrypto.open(key, r.bytes)
+                                } else null
+                                // A newer change may have come in while this downloaded.
+                                if (plain != null && settings.themeAt.value == t.at && photos.saveSharedWallpaper(plain)) {
+                                    settings.setWallpaper(SettingsStore.WALLPAPER_PHOTO)
+                                    loadWallpaperPhoto()
+                                }
+                                return@launch
+                            }
+                            is NtfyClient.DownloadResult.Gone -> return@launch
+                            is NtfyClient.DownloadResult.RetryLater -> delay(minOf(r.seconds * 1000L, 60_000L) * (attempt + 1))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun kickOutbox() {
         outboxKick.trySend(Unit)
     }
@@ -278,6 +362,15 @@ class AppContainer(private val app: Application) {
             try {
                 if (settings.profileDirty.value && connection.value == Connection.CONNECTED) {
                     if (syncProfile()) settings.setProfileDirty(false) else wait = 30_000L
+                }
+                if (settings.themeDirty.value && connection.value == Connection.CONNECTED) {
+                    val at = settings.themeAt.value
+                    if (syncTheme()) {
+                        // Changed again while sending? Then it stays marked and goes next round.
+                        if (settings.themeAt.value == at) settings.setThemeDirty(false)
+                    } else {
+                        wait = 30_000L
+                    }
                 }
                 uploads@ for (m in chat.pendingUploads()) {
                     val sealed = chat.readSealed(m)

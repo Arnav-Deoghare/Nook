@@ -63,6 +63,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -346,6 +348,16 @@ fun ChatScreen(
     // ---------------------------------------------------------------- photos, video, files
     var cameraOpen by remember { mutableStateOf(false) }
     var photoSource by remember { mutableStateOf<PhotoSource?>(null) }
+    // The keyboard goes away whenever the camera, the gallery or the file picker opens.
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val hideKeyboard = {
+        keyboard?.hide()
+        focusManager.clearFocus(force = true)
+    }
+    LaunchedEffect(cameraOpen, photoSource) {
+        if (cameraOpen || photoSource != null) hideKeyboard()
+    }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             val type = context.contentResolver.getType(uri).orEmpty()
@@ -353,6 +365,7 @@ fun ChatScreen(
         }
     }
     val launchGallery = {
+        hideKeyboard()
         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
     }
     // Something shared to Nook from another app (a reel link, text, a photo or video): ready to send.
@@ -775,9 +788,15 @@ fun ChatScreen(
                         }
                     }
                 },
-                onCamera = { cameraOpen = true },
+                onCamera = {
+                    hideKeyboard()
+                    cameraOpen = true
+                },
                 onPickMedia = launchGallery,
-                onPickFile = { pickFile.launch(arrayOf("*/*")) },
+                onPickFile = {
+                    hideKeyboard()
+                    pickFile.launch(arrayOf("*/*"))
+                },
                 onKeyboardImages = { images, keepAlive ->
                     val replyId = replyingToId
                     replyingToId = null
@@ -814,6 +833,7 @@ fun ChatScreen(
             CameraScreen(
                 onClose = { cameraOpen = false },
                 onCaptured = { bitmap -> photoSource = PhotoSource.Camera(bitmap) },
+                onVideo = { uri -> photoSource = PhotoSource.Video(uri) },
                 onPickGallery = launchGallery,
             )
         }
@@ -934,19 +954,24 @@ fun ChatScreen(
 /** Copies one message as-is, or several as "[time] Name: text" lines. */
 /**
  * Sends a message holding an Instagram reel or post link as a photo of its preview, with the
- * link (tidied, poster's username added) as the caption. False if there's no link or no preview,
- * so the caller sends it as plain text.
+ * link (tidied, poster's username and the post's own caption added) as the caption. False if
+ * there's no link or no preview, so the caller sends it as plain text.
  */
 private suspend fun sendReelWithPreview(context: Context, text: String, replyTo: String?): Boolean {
     val link = InstagramLink.find(text) ?: return false
     val container = context.appContainer
-    val (bytes, author) = kotlinx.coroutines.withTimeoutOrNull(8_000) { InstagramLink.fetchPreview(link) } ?: return false
+    val preview = kotlinx.coroutines.withTimeoutOrNull(8_000) { InstagramLink.fetchPreview(link) } ?: return false
+    val bytes = preview.picture
+    val author = link.account ?: preview.author
     val bitmap = runCatching { android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() ?: return false
     val photo = runCatching { container.photos.prepare(bitmap) }.getOrNull()
     bitmap.recycle()
     if (photo == null) return false
-    val caption = text.replace(link.url, link.cleanUrl(link.account ?: author))
-    if (!container.chat.captionFits(caption)) return false
+    // The post's caption is a nice-to-have: drop it if the message would get too long.
+    val caption = text.replace(link.url, link.cleanUrl(author, preview.caption))
+        .takeIf { container.chat.captionFits(it) }
+        ?: text.replace(link.url, link.cleanUrl(author)).takeIf { container.chat.captionFits(it) }
+        ?: return false
     val ok = container.chat.sendPhoto(photo, caption, viewOnce = false, replyTo = replyTo)
     if (ok) container.kickMedia()
     return ok

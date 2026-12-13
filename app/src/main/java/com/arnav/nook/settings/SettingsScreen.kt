@@ -191,6 +191,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             if (container.photos.saveWallpaper(uri)) {
                 s.setWallpaper(SettingsStore.WALLPAPER_PHOTO)
                 container.loadWallpaperPhoto()
+                container.themeChanged()
             } else {
                 Toast.makeText(context, "Couldn't use that photo", Toast.LENGTH_SHORT).show()
             }
@@ -444,11 +445,12 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             }
 
             Group("Appearance") {
-                Toggle(NookIcons.Moon, "Dark theme", null, dark, s::setDark)
+                // The whole look is shared with them: changing any of it changes it on their phone too.
+                Toggle(NookIcons.Moon, "Dark theme", "Your look changes for both of you", dark) { s.setDark(it); container.themeChanged() }
                 SectionLabel(NookIcons.Palette, "Accent colour", Accents.getOrNull(accent)?.name.orEmpty())
-                AccentPicker(selected = accent, dark = dark, onPick = s::setAccent)
+                AccentPicker(selected = accent, dark = dark, onPick = { s.setAccent(it); container.themeChanged() })
                 SectionLabel(NookIcons.ChatBubble, "Bubble style", if (bubbleStyle == 1) "Tailed" else "Rounded")
-                BubbleStylePicker(selected = bubbleStyle, onPick = s::setBubbleStyle)
+                BubbleStylePicker(selected = bubbleStyle, onPick = { s.setBubbleStyle(it); container.themeChanged() })
                 SectionLabel(NookIcons.Gallery, "Chat wallpaper", when {
                     wallpaper == SettingsStore.WALLPAPER_PHOTO -> "Your photo"
                     else -> WallpaperNames.getOrNull(wallpaper) ?: "Plain"
@@ -461,6 +463,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                         s.setWallpaper(id)
                         container.photos.deleteWallpaper()
                         container.wallpaperPhoto.value = null
+                        container.themeChanged()
                     },
                     onPickPhoto = {
                         wallpaperPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))

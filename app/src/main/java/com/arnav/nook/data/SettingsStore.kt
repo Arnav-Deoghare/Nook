@@ -41,6 +41,8 @@ class SettingsStore(context: Context) {
     private val _peerInstagram = str(PEER_INSTAGRAM, "")
     private val _profileDirty = bool(PROFILE_DIRTY, false)
     private val _profileVersion = int(PROFILE_VERSION, 0)
+    private val _themeDirty = bool(THEME_DIRTY, false)
+    private val _themeAt = long(THEME_AT, 0L)
 
     val dark: StateFlow<Boolean> = _dark
     val appLock: StateFlow<Boolean> = _appLock
@@ -81,6 +83,10 @@ class SettingsStore(context: Context) {
     val profileDirty: StateFlow<Boolean> = _profileDirty
     /** Bumped whenever a profile photo file changes, so the screens reload it. */
     val profileVersion: StateFlow<Int> = _profileVersion
+    /** You changed the chat's look (dark, accent, bubbles, wallpaper) and the other phone hasn't been sent it yet. */
+    val themeDirty: StateFlow<Boolean> = _themeDirty
+    /** When the chat's look last changed, on either phone (epoch millis). The newer change wins. */
+    val themeAt: StateFlow<Long> = _themeAt
 
     fun setDark(v: Boolean) { _dark.value = v; prefs.edit().putBoolean(DARK, v).apply() }
     fun setAppLock(v: Boolean) { _appLock.value = v; prefs.edit().putBoolean(APP_LOCK, v).apply() }
@@ -103,6 +109,8 @@ class SettingsStore(context: Context) {
     fun setPeerInstagram(v: String) { _peerInstagram.value = v; prefs.edit().putString(PEER_INSTAGRAM, v).apply() }
     fun setProfileDirty(v: Boolean) { _profileDirty.value = v; prefs.edit().putBoolean(PROFILE_DIRTY, v).apply() }
     fun bumpProfileVersion() { val n = _profileVersion.value + 1; _profileVersion.value = n; prefs.edit().putInt(PROFILE_VERSION, n).apply() }
+    fun setThemeDirty(v: Boolean) { _themeDirty.value = v; prefs.edit().putBoolean(THEME_DIRTY, v).apply() }
+    fun setThemeAt(v: Long) { _themeAt.value = v; prefs.edit().putLong(THEME_AT, v).apply() }
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
 
     fun setTone(v: String) {
@@ -211,6 +219,8 @@ class SettingsStore(context: Context) {
         private const val PEER_INSTAGRAM = "peer_instagram"
         private const val PROFILE_DIRTY = "profile_dirty"
         private const val PROFILE_VERSION = "profile_version"
+        private const val THEME_DIRTY = "theme_dirty"
+        private const val THEME_AT = "theme_at"
 
         /**
          * An Instagram username from whatever was typed or pasted: "@sam.k", "sam.k" or a profile
@@ -222,6 +232,6 @@ class SettingsStore(context: Context) {
             s = s.removePrefix("@").trim().trimEnd('/')
             return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
         }
-        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING)
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY)
     }
 }

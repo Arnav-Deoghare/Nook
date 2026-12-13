@@ -123,6 +123,7 @@ class RelayService : Service() {
                             r.stopTyping -> container.peerTypingUntil.value = 0L
                         }
                         r.profile?.let { container.onPeerProfile(it) }
+                        r.theme?.let { container.onPeerTheme(it) }
                         r.message?.let { m ->
                             if (m.hasMedia) container.kickMedia()
                             onNewMessage(m.preview())

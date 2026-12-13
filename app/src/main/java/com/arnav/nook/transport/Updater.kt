@@ -91,6 +91,11 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
                 client.newCall(request).execute().use { response ->
                     when {
                         response.code == 404 -> State.Failed("Repo not found on GitHub (it must be public)")
+                        // GitHub allows 60 API calls an hour per network (all phones and computers
+                        // on the same Wi-Fi share them). When they're used up, read the releases'
+                        // public feed instead, which doesn't count.
+                        response.code == 403 || response.code == 429 -> fromFeed(includeTestBuilds)
+                            ?: State.Failed(rateLimited(response.header("X-RateLimit-Reset")))
                         !response.isSuccessful -> State.Failed("GitHub said ${response.code}")
                         else -> parse(response.body?.string().orEmpty(), includeTestBuilds)
                     }
@@ -104,6 +109,47 @@ class Updater(private val app: Context, private val settings: SettingsStore) {
         if (result is State.Available && !result.prerelease) bannerDismissed.value = false
         _state.value = result
         return result
+    }
+
+    private fun rateLimited(reset: String?): String {
+        val minutes = reset?.toLongOrNull()?.let { ((it * 1000 - System.currentTimeMillis()) / 60_000 + 1).coerceAtLeast(1) }
+        return "GitHub's limit for update checks on this network is used up. Try again" +
+            (minutes?.let { " in $it min" } ?: " later")
+    }
+
+    /**
+     * The fallback when the API is rate-limited: GitHub's public releases feed, newest first. It has
+     * the tags but not the files, so the APK's address is built the way the release workflow names
+     * it (nook-<version>.apk) and checked before it's offered. Test builds are the "-dev." ones.
+     * Null if the feed can't be read either.
+     */
+    private fun fromFeed(includeTestBuilds: Boolean): State? = try {
+        val feed = client.newCall(
+            Request.Builder().url("https://github.com/$repo/releases.atom").header("User-Agent", "Nook/$currentVersion").build()
+        ).execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
+        if (feed == null) {
+            null
+        } else {
+            val versions = Regex("""<id>tag:github\.com,2008:Repository/\d+/v?([0-9][^<\s]*)</id>""")
+                .findAll(feed).map { it.groupValues[1] }
+                .filter { includeTestBuilds || !it.contains("-dev") }
+                .toList()
+            val best = versions.maxWithOrNull { a, b -> compareVersions(a, b) }
+            when {
+                best == null -> State.Failed("No releases on GitHub yet")
+                !isNewer(best, currentVersion) -> State.UpToDate
+                else -> {
+                    val url = "https://github.com/$repo/releases/download/v$best/nook-$best.apk"
+                    val exists = client.newCall(
+                        Request.Builder().url(url).head().header("User-Agent", "Nook/$currentVersion").build()
+                    ).execute().use { it.isSuccessful }
+                    if (exists) State.Available(best, url, 0, "", prerelease = best.contains("-dev")) else null
+                }
+            }
+        }
+    } catch (e: Exception) {
+        Log.w("NookUpdate", "Feed check failed: ${e.message}")
+        null
     }
 
     private fun parse(body: String, includeTestBuilds: Boolean): State {

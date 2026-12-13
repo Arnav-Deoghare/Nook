@@ -158,6 +158,28 @@ object NookIcons {
         )
     }
 
+    /** Paper plane outline, beside a shared reel or post. */
+    val SendOutline: ImageVector by lazy {
+        icon(
+            "SendOutline",
+            "M4.01,6.03l7.51,3.22 -7.52,-1 0.01,-2.22m7.5,8.72L4,17.97v-2.22l7.51,-1M2.01,3L2,10l15,2 -15,2 0.01,7L23,12 2.01,3z",
+        )
+    }
+
+    /** Scissors with a spark, like Instagram's remix mark, beside a shared reel or post. */
+    val Remix: ImageVector by lazy {
+        icon(
+            "Remix",
+            "M9.64,7.64c0.23,-0.5 0.36,-1.05 0.36,-1.64 0,-2.21 -1.79,-4 -4,-4S2,3.79 2,6s1.79,4 4,4c0.59,0 1.14,-0.13 1.64,-0.36L10,12" +
+                "l-2.36,2.36C7.14,14.13 6.59,14 6,14c-2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4c0,-0.59 -0.13,-1.14 -0.36,-1.64L12,14" +
+                "l5,5h3v-1L9.64,7.64zM6,8c-1.1,0 -2,-0.89 -2,-2s0.9,-2 2,-2 2,0.89 2,2 -0.9,2 -2,2zM6,20c-1.1,0 -2,-0.89 -2,-2" +
+                "s0.9,-2 2,-2 2,0.89 2,2 -0.9,2 -2,2zM12,12.5c-0.28,0 -0.5,-0.22 -0.5,-0.5s0.22,-0.5 0.5,-0.5 0.5,0.22 0.5,0.5" +
+                " -0.22,0.5 -0.5,0.5zM16,6l-3,3 2,2 3,-3z",
+            // The spark.
+            "M19.5,1l0.8,1.7 1.7,0.8 -1.7,0.8 -0.8,1.7 -0.8,-1.7 -1.7,-0.8 1.7,-0.8z",
+        )
+    }
+
     private fun icon(name: String, vararg paths: String): ImageVector {
         val builder = ImageVector.Builder(
             name = name,

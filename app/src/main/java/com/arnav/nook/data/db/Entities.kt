@@ -185,7 +185,8 @@ val MessageEntity.hasMedia: Boolean get() = kind != MessageEntity.KIND_NONE
 
 /** Short text for notifications, reply quotes and search results. */
 fun MessageEntity.preview(): String {
-    val caption = body.takeIf { it.isNotBlank() }
+    // A shared Instagram link can carry the post's caption after "#c="; that isn't shown here.
+    val caption = body.replace(CARRIED_CAPTION, "").takeIf { it.isNotBlank() }
     return when (kind) {
         MessageEntity.KIND_PHOTO -> if (viewOnce) "📷 View-once photo" else "📷 " + (caption ?: "Photo")
         MessageEntity.KIND_VIDEO -> if (viewOnce) "🎥 View-once video" else "🎥 " + (caption ?: "Video")
@@ -194,3 +195,5 @@ fun MessageEntity.preview(): String {
         else -> body
     }
 }
+
+private val CARRIED_CAPTION = Regex("""(?<=instagram\.com/\S{0,80})#c=\S*""", RegexOption.IGNORE_CASE)
