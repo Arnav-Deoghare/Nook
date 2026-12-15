@@ -55,6 +55,13 @@ interface MessageDao {
     )
     suspend fun search(query: String): List<MessageEntity>
 
+    /** Keyboard stickers and GIFs (sent or received) whose file is on this phone, for the sticker panel. */
+    @Query(
+        "SELECT * FROM messages WHERE (isPhoto = 1 OR mediaKind = ${MessageEntity.KIND_PHOTO}) AND viewOnce = 0 " +
+            "AND deleted = 0 AND mediaFile IS NOT NULL AND mediaMime IN ('image/gif', 'image/webp', 'image/png') ORDER BY localAt ASC",
+    )
+    fun observeKeyboardImages(): Flow<List<MessageEntity>>
+
     @Query("SELECT * FROM messages WHERE status != ${MessageEntity.SCHEDULED} ORDER BY localAt ASC, seq ASC")
     suspend fun all(): List<MessageEntity>
 

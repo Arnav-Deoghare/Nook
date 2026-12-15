@@ -747,6 +747,33 @@ fun ChatScreen(
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
             }
+            val sendKeyboardImages: (List<KeyboardImage>, Any) -> Unit = { images, keepAlive ->
+                val replyId = replyingToId
+                replyingToId = null
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                scope.launch {
+                    var sent = 0
+                    for (img in images) {
+                        val p = container.photos.prepareKeyboardImage(img.uri, img.mime)
+                        if (p == null) {
+                            Toast.makeText(context, "Couldn't send that sticker", Toast.LENGTH_SHORT).show()
+                            continue
+                        }
+                        val mime = if (img.mime in PhotoStore.KEEP_AS_IS) img.mime else "image/jpeg"
+                        val ok = chat.sendMedia(
+                            ChatRepository.MediaOut(
+                                MessageEntity.KIND_PHOTO, p.jpeg, p.width, p.height,
+                                mime = mime, thumb = p.thumb.takeIf { it.isNotEmpty() },
+                            ),
+                            caption = "", viewOnce = false, replyTo = if (sent == 0) replyId else null,
+                        )
+                        if (ok) sent++
+                    }
+                    if (sent > 0) container.kickMedia()
+                    // The keyboard's read permission lasts as long as this object does.
+                    keepAlive.hashCode()
+                }
+            }
             Composer(
                 draft = draft,
                 onDraft = {
@@ -808,31 +835,15 @@ fun ChatScreen(
                     hideKeyboard()
                     pickFile.launch(arrayOf("*/*"))
                 },
-                onKeyboardImages = { images, keepAlive ->
-                    val replyId = replyingToId
-                    replyingToId = null
-                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onKeyboardImages = sendKeyboardImages,
+                onSendSticker = { sticker ->
                     scope.launch {
-                        var sent = 0
-                        for (img in images) {
-                            val p = container.photos.prepareKeyboardImage(img.uri, img.mime)
-                            if (p == null) {
-                                Toast.makeText(context, "Couldn't send that sticker", Toast.LENGTH_SHORT).show()
-                                continue
-                            }
-                            val mime = if (img.mime in PhotoStore.KEEP_AS_IS) img.mime else "image/jpeg"
-                            val ok = chat.sendMedia(
-                                ChatRepository.MediaOut(
-                                    MessageEntity.KIND_PHOTO, p.jpeg, p.width, p.height,
-                                    mime = mime, thumb = p.thumb.takeIf { it.isNotEmpty() },
-                                ),
-                                caption = "", viewOnce = false, replyTo = if (sent == 0) replyId else null,
-                            )
-                            if (ok) sent++
+                        val file = container.stickers.copyForSending(sticker, container.photos.workFile("sticker-" + sticker.name))
+                        if (file == null) {
+                            Toast.makeText(context, "Couldn't send that sticker", Toast.LENGTH_SHORT).show()
+                        } else {
+                            sendKeyboardImages(listOf(KeyboardImage(Uri.fromFile(file), sticker.mime)), Unit)
                         }
-                        if (sent > 0) container.kickMedia()
-                        // The keyboard's read permission lasts as long as this object does.
-                        keepAlive.hashCode()
                     }
                 },
                 voice = voiceUi,

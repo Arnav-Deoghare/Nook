@@ -1,5 +1,33 @@
 package com.arnav.nook.chat
 
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.style.TextAlign
+import com.arnav.nook.appContainer
+import com.arnav.nook.data.StickerStore
+import kotlinx.coroutines.launch
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
@@ -137,6 +165,7 @@ class KeyboardImage(val uri: Uri, val mime: String)
  * The message bar, Instagram-style: a round camera button, the text box, then mic (hold to record
  * a voice note), gallery and plus. Once you type they give way to Send; hold Send to schedule.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Composer(
     draft: String,
@@ -153,9 +182,19 @@ fun Composer(
     onPickFile: () -> Unit,
     /** Images from the keyboard. Keep [keepAlive] referenced until they're read: it holds the read permission. */
     onKeyboardImages: (images: List<KeyboardImage>, keepAlive: Any) -> Unit,
+    /** A sticker or GIF tapped in the sticker panel. */
+    onSendSticker: (StickerStore.Saved) -> Unit,
     voice: VoiceUi,
 ) {
     val context = LocalContext.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    // The sticker panel takes the keyboard's place; the keyboard coming back closes it.
+    var stickersOpen by rememberSaveable { mutableStateOf(false) }
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(imeVisible) { if (imeVisible) stickersOpen = false }
+    LaunchedEffect(voice.recording) { if (voice.recording) stickersOpen = false }
+    BackHandler(enabled = stickersOpen) { stickersOpen = false }
     var dragX by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
     val showSend = draft.isNotBlank() || editing != null || (voice.recording && voice.locked)
@@ -268,9 +307,105 @@ fun Composer(
                 IconButton(onClick = onPickMedia) {
                     Icon(NookIcons.GalleryOutline, contentDescription = "Photo or video")
                 }
-                // A sticker button would go here once Nook has its own sticker picker.
+                IconButton(
+                    onClick = {
+                        if (stickersOpen) {
+                            stickersOpen = false
+                        } else {
+                            focus.clearFocus()
+                            keyboard?.hide()
+                            stickersOpen = true
+                        }
+                    },
+                ) {
+                    Icon(NookIcons.StickerOutline, contentDescription = if (stickersOpen) "Close stickers" else "Stickers")
+                }
                 AttachButton(onPickMedia, onPickFile)
             }
+        }
+
+        if (stickersOpen) StickerPanel(onSendSticker)
+    }
+}
+
+/**
+ * Saved stickers and GIFs, in two tabs, in the keyboard's place. Tap one to send it; hold it to
+ * remove it from here (the message in the chat stays).
+ */
+@Composable
+private fun StickerPanel(onSend: (StickerStore.Saved) -> Unit) {
+    val stickers = LocalContext.current.appContainer.stickers
+    val version by stickers.changes.collectAsState()
+    val all by produceState<List<StickerStore.Saved>?>(null, version) { value = stickers.list() }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .height(300.dp),
+    ) {
+        TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Stickers") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("GIFs") })
+        }
+        val shown = all?.filter { it.isGif == (tab == 1) }
+        when {
+            shown == null -> Unit
+            shown.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Text(
+                    if (tab == 0) "Stickers you or they send show up here" else "GIFs you or they send show up here",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            else -> LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                contentPadding = PaddingValues(8.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(shown, key = { it.name }) { s -> StickerCell(s, onSend) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun StickerCell(s: StickerStore.Saved, onSend: (StickerStore.Saved) -> Unit) {
+    val stickers = LocalContext.current.appContainer.stickers
+    val scope = rememberCoroutineScope()
+    val bitmap by produceState<Bitmap?>(null, s.name) { value = stickers.preview(s) }
+    var menu by remember { mutableStateOf(false) }
+    Box(
+        Modifier
+            .aspectRatio(1f)
+            .padding(4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .combinedClickable(
+                onClickLabel = "Send",
+                onLongClickLabel = "Remove",
+                onClick = { onSend(s) },
+                onLongClick = { menu = true },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        bitmap?.let {
+            Image(
+                bitmap = it.asImageBitmap(),
+                contentDescription = if (s.isGif) "GIF" else "Sticker",
+                contentScale = if (s.isGif) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(
+                text = { Text("Remove") },
+                leadingIcon = { Icon(Icons.Filled.Delete, null) },
+                onClick = {
+                    menu = false
+                    scope.launch { stickers.remove(s) }
+                },
+            )
         }
     }
 }

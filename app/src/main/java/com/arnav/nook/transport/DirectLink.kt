@@ -51,7 +51,9 @@ import kotlin.coroutines.resume
  * there is no TURN relay, so on some mobile networks no direct route exists and Nook just keeps
  * using the relay.
  *
- * The link is wanted while the chat is on screen on either phone and for [LINGER_MS] after.
+ * Every time Nook comes to the screen it tries to go direct straight away: the offer through the
+ * relay doubles as the ping that wakes the other phone's link. It retries a few times while the
+ * app stays open, and the link stays up for [LINGER_MS] after the app is closed on both phones.
  * Anything sent while it is down goes through the relay straight away.
  */
 class DirectLink(private val app: Context, private val scope: CoroutineScope, private val signals: Signals) {
@@ -74,7 +76,8 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
     val state: StateFlow<State> = _state
 
     /** True when envelopes can go over the link right now. */
-    val isUp: Boolean get() = _state.value == State.DIRECT && channel?.state() == DataChannel.State.OPEN
+    val isUp: Boolean get() = _state.value == State.DIRECT && channel?.state() == DataChannel.State.OPEN &&
+        iceState != PeerConnection.IceConnectionState.DISCONNECTED
 
     private val lock = Mutex()
     private val random = SecureRandom()
@@ -87,7 +90,9 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
     private var offering = false
     private var attempt: Job? = null
 
-    @Volatile private var chatOpen = false
+    @Volatile private var appOpen = false
+    /** Attempts in a row that found no route; after [MAX_TRIES] it waits for a new network or app open. */
+    @Volatile private var failures = 0
     @Volatile private var wantUntil = 0L
     @Volatile private var remoteWants = false
     /** What this phone last told the other about wanting the link, so changes get sent. */
@@ -138,10 +143,15 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
 
     // ---------------------------------------------------------------- wanting the link
 
-    /** The chat screen opened or closed on this phone. */
-    fun setChatOpen(open: Boolean) {
-        if (open && !chatOpen) gaveUp = false
-        chatOpen = open
+    /** Nook came to the screen (any screen) or went to the background on this phone. */
+    fun setAppOpen(open: Boolean) {
+        if (open && !appOpen) {
+            // A fresh start every time the app opens: try at once, whatever happened before.
+            gaveUp = false
+            failures = 0
+            lastAttemptAt = 0L
+        }
+        appOpen = open
         if (!open) wantUntil = System.currentTimeMillis() + LINGER_MS
         wake.trySend(Unit)
     }
@@ -151,7 +161,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         wake.trySend(Unit)
     }
 
-    private fun localWants() = chatOpen || System.currentTimeMillis() < wantUntil
+    private fun localWants() = appOpen || System.currentTimeMillis() < wantUntil
 
     /** Opens the link when it's wanted and closes it when neither phone wants it any more. */
     private suspend fun manage() {
@@ -246,8 +256,9 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
             delay(CONNECT_TIMEOUT_MS)
             lock.withLock {
                 if (sessionId == id && _state.value == State.CONNECTING) {
-                    gaveUp = true
-                    fail("No direct route")
+                    failures++
+                    if (failures >= MAX_TRIES) gaveUp = true
+                    fail("No direct route (try $failures)")
                 }
             }
         }
@@ -280,8 +291,22 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
     private val observer = object : PeerConnection.Observer {
         override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
         override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
-            if (s == PeerConnection.IceConnectionState.FAILED || s == PeerConnection.IceConnectionState.CLOSED) {
-                scope.launch { lock.withLock { if (_state.value != State.OFF) fail("Link lost ($s)") } }
+            iceState = s
+            when (s) {
+                PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED ->
+                    scope.launch { lock.withLock { if (_state.value != State.OFF) fail("Link lost ($s)") } }
+                // Often a phone that went to sleep or changed network. WebRTC can take half a minute
+                // to call it failed; meanwhile messages would wait on a dead link, so give up sooner.
+                PeerConnection.IceConnectionState.DISCONNECTED -> {
+                    val conn = pc
+                    scope.launch {
+                        delay(DISCONNECT_GRACE_MS)
+                        lock.withLock {
+                            if (pc === conn && iceState == PeerConnection.IceConnectionState.DISCONNECTED) fail("Link went quiet")
+                        }
+                    }
+                }
+                else -> Unit
             }
         }
         override fun onIceConnectionReceivingChange(receiving: Boolean) {}
@@ -299,6 +324,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
     }
 
     @Volatile private var gathered: CompletableDeferred<Unit>? = null
+    @Volatile private var iceState: PeerConnection.IceConnectionState? = null
 
     private fun attach(dc: DataChannel) {
         channel = dc
@@ -308,6 +334,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
                 when (dc.state()) {
                     DataChannel.State.OPEN -> {
                         attempt?.cancel()
+                        failures = 0
                         lastTraffic = System.currentTimeMillis()
                         _state.value = State.DIRECT
                         Log.i(TAG, "Direct link open")
@@ -345,6 +372,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         attempt = null
         offering = false
         remoteWants = false
+        iceState = null
         val dc = channel
         val conn = pc
         channel = null
@@ -372,6 +400,11 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         val ok = sendText(JSONObject().put("t", "env").put("i", seq).put("p", payload))
         val acked = ok && withTimeoutOrNull(ACK_TIMEOUT_MS) { try { ack.await(); true } catch (e: Exception) { false } } == true
         acks.remove(seq)
+        if (!acked && _state.value == State.DIRECT) {
+            // The other phone didn't confirm: treat the link as dead so everything after this goes
+            // through the relay at once instead of each message waiting here first.
+            lock.withLock { if (_state.value == State.DIRECT) fail("No reply over the link") }
+        }
         return acked
     }
 
@@ -572,11 +605,14 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         const val MAX_FILE_BYTES = 50_000_000
 
         private val STUN = listOf("stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302")
-        private const val CONNECT_TIMEOUT_MS = 25_000L
+        // Long enough for the offer and answer to cross the relay to a phone that was asleep.
+        private const val CONNECT_TIMEOUT_MS = 40_000L
+        private const val MAX_TRIES = 3
         private const val GATHER_TIMEOUT_MS = 5_000L
-        private const val RETRY_GAP_MS = 2 * 60_000L
+        private const val RETRY_GAP_MS = 20_000L
         private const val SIGNAL_MAX_AGE_MS = 120_000L
-        private const val ACK_TIMEOUT_MS = 6_000L
+        private const val ACK_TIMEOUT_MS = 4_000L
+        private const val DISCONNECT_GRACE_MS = 5_000L
         private const val CHUNK = 60_000
         private const val MAX_BUFFERED = 2_000_000L
         private val HASH_RE = Regex("[0-9a-f]{64}")

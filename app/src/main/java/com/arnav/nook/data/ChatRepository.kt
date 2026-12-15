@@ -99,6 +99,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     val chatMessages: Flow<List<MessageEntity>> = messages.observeChat()
     val scheduledMessages: Flow<List<MessageEntity>> = messages.observeScheduled()
     val starredMessages: Flow<List<MessageEntity>> = messages.observeStarred()
+    val keyboardImages: Flow<List<MessageEntity>> = messages.observeKeyboardImages()
 
     suspend fun currentPeer(): PeerEntity? = peers.get()
 

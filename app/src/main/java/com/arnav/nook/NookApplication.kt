@@ -9,6 +9,7 @@ import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.crypto.KeyVault
 import com.arnav.nook.data.ChatRepository
 import com.arnav.nook.data.PhotoStore
+import com.arnav.nook.data.StickerStore
 import com.arnav.nook.data.VideoPrep
 import com.arnav.nook.data.VoicePlayer
 import com.arnav.nook.data.VoiceRecorder
@@ -37,6 +38,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -56,6 +58,16 @@ class NookApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        // Every time Nook comes to the screen, try to go direct with the other phone.
+        androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+            androidx.lifecycle.LifecycleEventObserver { _, event ->
+                when (event) {
+                    androidx.lifecycle.Lifecycle.Event.ON_START -> container.direct.setAppOpen(true)
+                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> container.direct.setAppOpen(false)
+                    else -> Unit
+                }
+            }
+        )
     }
 }
 
@@ -73,6 +85,7 @@ class AppContainer(private val app: Application) {
     val settings = SettingsStore(app)
     private val database = NookDatabase.open(app)
     val photos = PhotoStore(app)
+    val stickers = StickerStore(app)
     val chat = ChatRepository(database, photos)
     val voiceRecorder = VoiceRecorder(app, photos)
     val voicePlayer by lazy { VoicePlayer(app) }
@@ -149,8 +162,17 @@ class AppContainer(private val app: Application) {
         }
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
-        // The direct link is wanted while the chat is on screen (and a few minutes after).
-        appScope.launch { chatVisible.collect { direct.setChatOpen(it) } }
+        // Every sticker or GIF either of you sends goes into the sticker panel.
+        appScope.launch {
+            ready.first { it }
+            chat.keyboardImages.collect { list ->
+                try {
+                    stickers.importFrom(list, photos)
+                } catch (e: Exception) {
+                    Log.w("NookStickers", "Import failed: ${e.message}")
+                }
+            }
+        }
         appScope.launch {
             direct.state.collect { s ->
                 ChatRepository.directLinkUp = s == DirectLink.State.DIRECT
@@ -544,6 +566,9 @@ class AppContainer(private val app: Application) {
                 photos.mediaDir.listFiles()
                     ?.filter { it.isFile && !it.name.endsWith(".tmp") }
                     ?.forEach { putFile("media/" + it.name, it) }
+                stickers.dir.listFiles()
+                    ?.filter { it.isFile && !it.name.endsWith(".tmp") }
+                    ?.forEach { putFile("stickers/" + it.name, it) }
             }
         } finally {
             work.deleteRecursively()
@@ -573,6 +598,7 @@ class AppContainer(private val app: Application) {
         check(chat.currentPeer() == null) { "This phone is already paired. Restore only works on a fresh install." }
         val work = File(app.cacheDir, "restore").apply { deleteRecursively(); mkdirs() }
         val mediaWork = File(work, "media").apply { mkdirs() }
+        val stickersWork = File(work, "stickers").apply { mkdirs() }
         try {
             var manifest: JSONObject? = null
             var dbKey: ByteArray? = null
@@ -593,6 +619,8 @@ class AppContainer(private val app: Application) {
                         name == "me.jpg" || name == "peer.jpg" -> File(work, name).outputStream().use { zip.copyTo(it) }
                         name.startsWith("media/") && name.removePrefix("media/").matches(safeName) ->
                             File(mediaWork, name.removePrefix("media/")).outputStream().use { zip.copyTo(it, 64 * 1024) }
+                        name.startsWith("stickers/") && name.removePrefix("stickers/").matches(safeName) ->
+                            File(stickersWork, name.removePrefix("stickers/")).outputStream().use { zip.copyTo(it, 64 * 1024) }
                     }
                     zip.closeEntry()
                 }
@@ -617,6 +645,8 @@ class AppContainer(private val app: Application) {
             KeyVault.replacePassphrase(app, key)
             photos.deleteAll()
             mediaWork.listFiles()?.forEach { moveFile(it, File(photos.mediaDir, it.name)) }
+            stickers.deleteAll()
+            stickersWork.listFiles()?.forEach { moveFile(it, File(stickers.dir, it.name)) }
             photos.deleteWallpaper()
             File(work, "wallpaper.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.wallpaperPath) }
             File(work, "me.jpg").takeIf { it.exists() }?.let { moveFile(it, photos.myPhotoPath) }
@@ -646,6 +676,7 @@ class AppContainer(private val app: Application) {
         try { database.close() } catch (_: Exception) {}
         app.deleteDatabase(NookDatabase.NAME)
         photos.deleteAll()
+        stickers.deleteAll()
         wallpaperPhoto.value = null
         myPhoto.value = null
         peerPhoto.value = null

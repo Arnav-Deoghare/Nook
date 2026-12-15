@@ -9,11 +9,17 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.LruCache
+import com.arnav.nook.crypto.KeyVault
 import com.arnav.nook.crypto.MediaCrypto
+import com.arnav.nook.crypto.Primitives
 import androidx.core.content.FileProvider
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.kind
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -383,5 +389,135 @@ class PhotoStore(private val context: Context) {
 
         /** Formats kept byte-for-byte when they come from the keyboard. */
         val KEEP_AS_IS = setOf("image/gif", "image/webp", "image/png")
+    }
+}
+
+/**
+ * The sticker panel's library: every sticker and GIF that either of you sends is kept here, so it
+ * stays even after the message disappears. Each phone keeps its own. Files are sealed like other
+ * media, under a key derived from the database key, so a backup restores them with everything else.
+ * Removed ones are remembered by hash so they don't come back from the chat.
+ */
+class StickerStore(private val context: Context) {
+    class Saved(val name: String, val mime: String, val savedAt: Long) {
+        val isGif: Boolean get() = mime == "image/gif"
+    }
+
+    val dir: File get() = File(context.noBackupFilesDir, "stickers").also { it.mkdirs() }
+    private val removedFile: File get() = File(dir, REMOVED)
+    private val key: ByteArray by lazy {
+        Primitives.sha256("nook/v1/stickers".toByteArray() + KeyVault.databasePassphrase(context))
+    }
+    private val lock = Mutex()
+    private val imported = HashSet<String>()
+    private val previews = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
+
+    private val _changes = MutableStateFlow(0)
+    /** Goes up whenever a sticker is added or removed, so the panel reloads. */
+    val changes: StateFlow<Int> = _changes
+
+    /** All saved stickers and GIFs, most recently saved or sent first. */
+    suspend fun list(): List<Saved> = withContext(Dispatchers.IO) {
+        dir.listFiles()
+            ?.mapNotNull { f ->
+                val mime = EXT_MIME[f.name.substringAfterLast('.', "")]
+                if (f.isFile && mime != null) Saved(f.name, mime, f.lastModified()) else null
+            }
+            ?.sortedByDescending { it.savedAt }
+            ?: emptyList()
+    }
+
+    /** Saves a sticker or GIF unless it's already here or was removed. Returns true if it was new. */
+    suspend fun add(plain: ByteArray, mime: String): Boolean = withContext(Dispatchers.IO) {
+        val ext = MIME_EXT[mime] ?: return@withContext false
+        if (plain.isEmpty() || plain.size > MAX_BYTES) return@withContext false
+        val hash = Primitives.hex(Primitives.sha256(plain)).take(32)
+        val added = lock.withLock {
+            val target = File(dir, "$hash.$ext")
+            if (target.exists() || hash in removed()) {
+                false
+            } else {
+                val tmp = File(dir, "$hash.tmp")
+                tmp.writeBytes(MediaCrypto.seal(key, plain))
+                tmp.renameTo(target)
+            }
+        }
+        if (added) _changes.value++
+        added
+    }
+
+    /** Saves the stickers and GIFs among these chat messages that aren't saved yet. */
+    suspend fun importFrom(messages: List<MessageEntity>, photos: PhotoStore) {
+        for (m in messages) {
+            if (m.id in imported) continue
+            val mime = m.mediaMime ?: continue
+            val bytes = try { photos.plainBytes(m) } catch (e: Exception) { null } ?: continue // not downloaded yet; try again next time
+            add(bytes, mime)
+            imported.add(m.id)
+        }
+    }
+
+    /** The decrypted sticker, in memory only. */
+    suspend fun read(s: Saved): ByteArray? = withContext(Dispatchers.IO) {
+        val f = File(dir, s.name)
+        if (!f.exists()) return@withContext null
+        try { MediaCrypto.open(key, f.readBytes()) } catch (e: Exception) { null }
+    }
+
+    /** Writes a readable copy to Nook's private cache so it can go through the normal sending path. */
+    suspend fun copyForSending(s: Saved, out: File): File? {
+        val bytes = read(s) ?: return null
+        return withContext(Dispatchers.IO) {
+            out.writeBytes(bytes)
+            // Sending one moves it to the front of the panel.
+            File(dir, s.name).setLastModified(System.currentTimeMillis())
+            _changes.value++
+            out
+        }
+    }
+
+    /** A small still picture for the panel's grid (the first frame of a GIF). */
+    suspend fun preview(s: Saved): Bitmap? {
+        previews.get(s.name)?.let { return it }
+        val bytes = read(s) ?: return null
+        val bmp = withContext(Dispatchers.Default) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= PREVIEW_PX) sample *= 2
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: return null
+        previews.put(s.name, bmp)
+        return bmp
+    }
+
+    /** Takes it out of the panel for good, even if it's still in the chat. */
+    suspend fun remove(s: Saved) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            removedFile.appendText(s.name.substringBeforeLast('.') + "\n")
+            File(dir, s.name).delete()
+        }
+        previews.remove(s.name)
+        _changes.value++
+    }
+
+    fun deleteAll() {
+        dir.listFiles()?.forEach { it.delete() }
+        previews.evictAll()
+        imported.clear()
+        _changes.value++
+    }
+
+    private fun removed(): Set<String> =
+        if (removedFile.exists()) removedFile.readLines().filter { it.isNotBlank() }.toSet() else emptySet()
+
+    companion object {
+        const val REMOVED = "removed.txt"
+        private const val MAX_BYTES = 15_000_000
+        private const val PREVIEW_PX = 160
+        private val MIME_EXT = mapOf("image/gif" to "gif", "image/webp" to "webp", "image/png" to "png")
+        private val EXT_MIME = MIME_EXT.entries.associate { (k, v) -> v to k }
     }
 }
