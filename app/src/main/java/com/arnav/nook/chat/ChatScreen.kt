@@ -73,6 +73,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.arnav.nook.BubbleActivity
 import com.arnav.nook.Connection
+import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.ChatRepository
 import com.arnav.nook.data.PhotoStore
@@ -147,6 +148,8 @@ fun ChatScreen(
     val allMessages by chat.chatMessages.collectAsState(initial = null)
     val scheduled by chat.scheduledMessages.collectAsState(initial = emptyList())
     val connection by container.connection.collectAsState()
+    val directState by container.direct.state.collectAsState()
+    val showConnectionType by container.settings.showConnectionType.collectAsState()
     val sendProblem by container.sendProblem.collectAsState()
     val readReceipts by container.settings.readReceipts.collectAsState()
     val askedBattery by container.settings.askedBattery.collectAsState()
@@ -384,8 +387,9 @@ fun ChatScreen(
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val info = describeFile(context, uri)
-            if (info.size > ChatRepository.MAX_MEDIA_BYTES) {
-                Toast.makeText(context, "Files can be up to 14 MB on the free relay", Toast.LENGTH_LONG).show()
+            if (info.size > ChatRepository.maxMediaBytes()) {
+                val limit = if (ChatRepository.directLinkUp) "49 MB" else "14 MB"
+                Toast.makeText(context, "Files can be up to $limit right now", Toast.LENGTH_LONG).show()
             } else {
                 pendingFile = info
             }
@@ -543,7 +547,14 @@ fun ChatScreen(
                     ChatTopBar(
                         name = peer.name,
                         status = when {
+                            showConnectionType -> when {
+                                directState == DirectLink.State.DIRECT -> "Direct"
+                                directState == DirectLink.State.CONNECTING -> "Relay · going direct…"
+                                connection == Connection.CONNECTED -> "Relay"
+                                else -> "Offline"
+                            } + (sendProblem?.let { " · $it" } ?: "")
                             sendProblem != null -> sendProblem.orEmpty()
+                            directState == DirectLink.State.DIRECT -> "End-to-end encrypted"
                             connection == Connection.CONNECTED -> "End-to-end encrypted"
                             connection == Connection.CONNECTING -> "Connecting…"
                             else -> "Offline, messages will wait"

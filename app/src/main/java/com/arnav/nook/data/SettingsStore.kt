@@ -43,6 +43,7 @@ class SettingsStore(context: Context) {
     private val _profileVersion = int(PROFILE_VERSION, 0)
     private val _themeDirty = bool(THEME_DIRTY, false)
     private val _themeAt = long(THEME_AT, 0L)
+    private val _showConnectionType = bool(SHOW_CONNECTION_TYPE, false)
 
     val dark: StateFlow<Boolean> = _dark
     val appLock: StateFlow<Boolean> = _appLock
@@ -51,6 +52,8 @@ class SettingsStore(context: Context) {
     val readReceipts: StateFlow<Boolean> = _readReceipts
     /** Sending "typing…" costs relay quota, so it is off by default. Showing theirs is always on. */
     val typingIndicator: StateFlow<Boolean> = _typingIndicator
+    /** Debug: shows "Direct" or "Relay" in the chat header. In the hidden settings. */
+    val showConnectionType: StateFlow<Boolean> = _showConnectionType
     val relayUrl: StateFlow<String> = _relayUrl
     val relayToken: StateFlow<String> = _relayToken
     val askedBattery: StateFlow<Boolean> = _askedBattery
@@ -94,6 +97,7 @@ class SettingsStore(context: Context) {
     fun setNotificationPreview(v: Boolean) { _notificationPreview.value = v; prefs.edit().putBoolean(NOTIFICATION_PREVIEW, v).apply() }
     fun setReadReceipts(v: Boolean) { _readReceipts.value = v; prefs.edit().putBoolean(READ_RECEIPTS, v).apply() }
     fun setTypingIndicator(v: Boolean) { _typingIndicator.value = v; prefs.edit().putBoolean(TYPING_INDICATOR, v).apply() }
+    fun setShowConnectionType(v: Boolean) { _showConnectionType.value = v; prefs.edit().putBoolean(SHOW_CONNECTION_TYPE, v).apply() }
     fun setIntroSeen(v: Boolean) { _introSeen.value = v; prefs.edit().putBoolean(INTRO_SEEN, v).apply() }
     fun setAskedBattery(v: Boolean) { _askedBattery.value = v; prefs.edit().putBoolean(ASKED_BATTERY, v).apply() }
 
@@ -199,6 +203,7 @@ class SettingsStore(context: Context) {
         private const val NOTIFICATION_PREVIEW = "notification_preview"
         private const val READ_RECEIPTS = "read_receipts"
         private const val TYPING_INDICATOR = "typing_indicator"
+        private const val SHOW_CONNECTION_TYPE = "show_connection_type"
         private const val RELAY_URL = "relay_url"
         private const val RELAY_TOKEN = "relay_token"
         private const val ASKED_BATTERY = "asked_battery"

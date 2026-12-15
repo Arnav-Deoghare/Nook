@@ -105,7 +105,7 @@ class PhotoStore(private val context: Context) {
         } catch (e: Exception) {
             null
         } ?: return@withContext null
-        if (bytes.size > ChatRepository.MAX_MEDIA_BYTES) return@withContext null
+        if (bytes.size > ChatRepository.maxMediaBytes()) return@withContext null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null

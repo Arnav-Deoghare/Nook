@@ -61,7 +61,7 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
         try {
             withContext(Dispatchers.Main) { transform(uri, out.absolutePath, onProgress) }
             val bytes = withContext(Dispatchers.IO) { out.readBytes() }
-            if (bytes.size > ChatRepository.MAX_MEDIA_BYTES) throw TooLargeException()
+            if (bytes.size > ChatRepository.maxMediaBytes()) throw TooLargeException()
             val info = retrieve(Uri.fromFile(out)) { r ->
                 val w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 val h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
