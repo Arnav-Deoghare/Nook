@@ -890,7 +890,7 @@ private fun ProfileCard(peer: PeerEntity) {
             Icon(
                 Icons.Filled.Lock,
                 contentDescription = null,
-                modifier = Modifier.size(13.dp),
+                modifier = Modifier.size(12.dp),
                 tint = MaterialTheme.colorScheme.primary,
             )
             Spacer(Modifier.width(4.dp))
@@ -931,7 +931,7 @@ private fun IconBadge(icon: ImageVector, tint: Color) {
             .background(tint.copy(alpha = 0.16f)),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
     }
 }
 

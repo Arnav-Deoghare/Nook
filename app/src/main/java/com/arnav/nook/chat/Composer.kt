@@ -36,12 +36,12 @@ import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -283,7 +283,7 @@ fun Composer(
                 AnimatedContent(
                     targetState = showSend,
                     transitionSpec = {
-                        (scaleIn(spring(dampingRatio = 0.55f)) + fadeIn(tween(120))) togetherWith
+                        (scaleIn(tween(160, easing = FastOutSlowInEasing)) + fadeIn(tween(120))) togetherWith
                             (scaleOut(tween(100)) + fadeOut(tween(100)))
                     },
                     label = "send-mic",
@@ -542,7 +542,7 @@ private fun MessageField(
                 singleLine = false,
                 visualTransformation = VisualTransformation.None,
                 interactionSource = interaction,
-                placeholder = { Text("Message...") },
+                placeholder = { Text("Message") },
                 shape = RoundedCornerShape(24.dp),
                 colors = colors,
                 contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(start = 10.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
@@ -600,7 +600,7 @@ private fun MicButton(voice: VoiceUi, onDrag: (Float, Float) -> Unit) {
     val drag by rememberUpdatedState(onDrag)
     val grow by animateFloatAsState(
         if (voice.recording) 1.35f + voice.level * 0.25f else 1f,
-        spring(dampingRatio = 0.5f),
+        tween(160, easing = FastOutSlowInEasing),
         label = "mic-scale",
     )
     Box(

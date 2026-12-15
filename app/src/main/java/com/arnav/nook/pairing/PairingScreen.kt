@@ -799,21 +799,10 @@ fun IntroScreen(onDone: () -> Unit) {
 
 @Composable
 private fun IntroGlyph(icon: androidx.compose.ui.graphics.vector.ImageVector) {
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "glyph")
-    val scale by pulse.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.08f,
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            androidx.compose.animation.core.tween(1600),
-            androidx.compose.animation.core.RepeatMode.Reverse,
-        ),
-        label = "scale",
-    )
     Box(contentAlignment = Alignment.Center) {
         Box(
             Modifier
-                .size(170.dp)
-                .graphicsLayer { scaleX = scale; scaleY = scale }
+                .size(168.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.08f))
         )
@@ -821,14 +810,10 @@ private fun IntroGlyph(icon: androidx.compose.ui.graphics.vector.ImageVector) {
             Modifier
                 .size(116.dp)
                 .clip(CircleShape)
-                .background(
-                    androidx.compose.ui.graphics.Brush.linearGradient(
-                        listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primaryContainer)
-                    )
-                ),
+                .background(MaterialTheme.colorScheme.primary),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(52.dp))
+            Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(48.dp))
         }
     }
 }

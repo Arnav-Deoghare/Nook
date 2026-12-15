@@ -126,7 +126,7 @@ fun ChatTopBar(
                             Icon(
                                 Icons.Filled.Lock,
                                 contentDescription = null,
-                                modifier = Modifier.size(11.dp),
+                                modifier = Modifier.size(12.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Spacer(Modifier.width(4.dp))
@@ -372,7 +372,7 @@ private fun kindName(kind: Int) = when (kind) {
 
 @Composable
 private fun InfoRow(label: String, value: String) {
-    Column(Modifier.padding(vertical = 5.dp)) {
+    Column(Modifier.padding(vertical = 4.dp)) {
         Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         Text(value, style = MaterialTheme.typography.bodyMedium)
     }
@@ -390,7 +390,7 @@ fun ScheduledDialog(
         title = { Text("Scheduled messages") },
         text = {
             Column {
-                if (items.isEmpty()) Text("Nothing scheduled.")
+                if (items.isEmpty()) Text("Nothing scheduled")
                 items.forEachIndexed { i, m ->
                     if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp))
                     val at = m.scheduledAt ?: m.sentAt
@@ -486,7 +486,7 @@ fun ScrollToBottom(visible: Boolean, unseen: Int, onClick: () -> Unit, modifier:
                         .widthIn(min = 20.dp)
                         .height(20.dp)
                         .background(MaterialTheme.colorScheme.primary, CircleShape)
-                        .padding(horizontal = 5.dp),
+                        .padding(horizontal = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

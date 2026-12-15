@@ -84,7 +84,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -355,7 +354,6 @@ fun Bubble(
                         Text(
                             if (mine) "You deleted this message" else "Message deleted",
                             color = fg.copy(alpha = 0.6f),
-                            fontStyle = FontStyle.Italic,
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     } else {
@@ -461,12 +459,12 @@ fun Bubble(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             if (m.starred) {
-                                Icon(Icons.Filled.Star, "Starred", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
-                                Spacer(Modifier.width(3.dp))
+                                Icon(Icons.Filled.Star, "Starred", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(12.dp))
+                                Spacer(Modifier.width(4.dp))
                             }
                             if (m.expireAt != null) {
-                                Icon(NookIcons.Clock, "Disappears", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(11.dp))
-                                Spacer(Modifier.width(3.dp))
+                                Icon(NookIcons.Clock, "Disappears", tint = metaFg.copy(alpha = 0.75f), modifier = Modifier.size(12.dp))
+                                Spacer(Modifier.width(4.dp))
                             }
                             if (edited) {
                                 Text("Edited", style = MaterialTheme.typography.labelSmall, color = metaFg.copy(alpha = 0.75f))
@@ -693,8 +691,7 @@ private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean
                     Text(
                         text,
                         style = MaterialTheme.typography.bodyMedium,
-                        fontStyle = if (unavailable) FontStyle.Italic else null,
-                        color = quoteFg,
+                        color = if (unavailable) quoteFg.copy(alpha = 0.6f) else quoteFg,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -855,9 +852,7 @@ private fun ReelCard(
     val pictureBox: @Composable (Modifier) -> Unit = { mod ->
         Box(
             mod.background(
-                Brush.verticalGradient(
-                    listOf(colors.mine.first().copy(alpha = 0.55f), colors.mine.last().copy(alpha = 0.3f), Color(0xFF121212))
-                )
+                MaterialTheme.colorScheme.surfaceContainerHigh
             ),
         ) {
             if (picture != null) {
@@ -888,7 +883,7 @@ private fun ReelCard(
                         .align(Alignment.BottomStart)
                         .padding(12.dp)
                         .size(24.dp)
-                        .background(Color.White.copy(alpha = 0.92f), RoundedCornerShape(7.dp)),
+                        .background(Color.White.copy(alpha = 0.92f), RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(Icons.Filled.PlayArrow, null, tint = Color(0xFF3A3A3A), modifier = Modifier.size(16.dp))

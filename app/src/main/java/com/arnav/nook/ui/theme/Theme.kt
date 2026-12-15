@@ -11,7 +11,6 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.core.graphics.ColorUtils
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -114,9 +113,9 @@ private fun ColorScheme.withAccent(t: AccentTones): ColorScheme = copy(
 )
 
 /**
- * Chat bubble colours: my messages on a gradient made from the accent, theirs on plain grey.
- * The gradient uses the accent's deep (light-theme) tone in both themes, so white text stays
- * readable on it and dark mode shows the same gradient.
+ * Chat bubble colours: my messages in the accent's deep (light-theme) tone, theirs on plain grey.
+ * The deep tone is used in both themes, so white text stays readable on it.
+ * [mine] holds two equal stops so callers can keep drawing it as a brush.
  */
 class BubbleColors(val mine: List<Color>, val onMine: Color, val theirs: Color, val onTheirs: Color)
 
@@ -125,13 +124,9 @@ val LocalBubbleColors = staticCompositionLocalOf {
 }
 
 private fun bubbleColors(a: Accent, dark: Boolean): BubbleColors {
-    val start = Color(a.light.primary)
-    val hsl = FloatArray(3)
-    ColorUtils.colorToHSL(start.toArgb(), hsl)
-    // Ends 40° round the colour wheel and a touch darker, so white text keeps its contrast.
-    val end = Color(ColorUtils.HSLToColor(floatArrayOf((hsl[0] + 320f) % 360f, hsl[1], hsl[2] * 0.88f)))
+    val tone = Color(a.light.primary)
     return BubbleColors(
-        mine = listOf(start, end),
+        mine = listOf(tone, tone),
         onMine = Color(a.light.onPrimary),
         theirs = if (dark) Color(0xFF262626) else Color(0xFFEFEFEF),
         onTheirs = if (dark) Color(0xFFF2F2F2) else Color(0xFF1A1A1A),
