@@ -157,6 +157,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     val preview by s.notificationPreview.collectAsState()
     val receipts by s.readReceipts.collectAsState()
     val typing by s.typingIndicator.collectAsState()
+    val showConnectionType by s.showConnectionType.collectAsState()
     val relayUrl by s.relayUrl.collectAsState()
     val relayToken by s.relayToken.collectAsState()
     val accent by s.accent.collectAsState()
@@ -476,7 +477,16 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             // it on one phone breaks the chat), so it's hidden until you tap the About text 7 times.
             val unrestricted = remember(batteryCheck) { isIgnoringBattery(context) }
             val showRelay = advanced || relayUrl != SettingsStore.DEFAULT_RELAY
-            if (!unrestricted || showRelay) Group("Connection") {
+            if (!unrestricted || showRelay || showConnectionType) Group("Connection") {
+                if (advanced || showConnectionType) {
+                    Toggle(
+                        Icons.Filled.Info,
+                        "Show connection type",
+                        "Debug: the chat header says Direct or Relay",
+                        showConnectionType,
+                        s::setShowConnectionType,
+                    )
+                }
                 if (!unrestricted) {
                     Item(
                         icon = Icons.Filled.Refresh,

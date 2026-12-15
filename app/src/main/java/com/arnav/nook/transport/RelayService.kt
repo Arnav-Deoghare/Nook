@@ -13,8 +13,6 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.arnav.nook.Connection
 import com.arnav.nook.appContainer
-import com.arnav.nook.data.db.hasMedia
-import com.arnav.nook.data.db.preview
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -114,20 +112,11 @@ class RelayService : Service() {
                         container.connection.value = Connection.CONNECTED
                         container.kickOutbox()
                         container.kickMedia()
+                        container.direct.relayReady()
                         backoff = 2_000L
                     },
                     onEvent = { event ->
-                        val r = container.chat.receive(event.id, event.message)
-                        when {
-                            r.typing -> container.peerTypingUntil.value = System.currentTimeMillis() + 12_000L
-                            r.stopTyping -> container.peerTypingUntil.value = 0L
-                        }
-                        r.profile?.let { container.onPeerProfile(it) }
-                        r.theme?.let { container.onPeerTheme(it) }
-                        r.message?.let { m ->
-                            if (m.hasMedia) container.kickMedia()
-                            onNewMessage(m.preview())
-                        }
+                        container.onReceived(container.chat.receive(event.id, event.message))
                     },
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -139,22 +128,6 @@ class RelayService : Service() {
             withTimeoutOrNull(backoff) { wake.receive() }
             backoff = (backoff * 2).coerceAtMost(60_000L)
         }
-    }
-
-    private suspend fun onNewMessage(@Suppress("UNUSED_PARAMETER") body: String) {
-        val c = appContainer
-        if (c.chatVisible.value) {
-            if (c.chat.markRead(c.settings.readReceipts.value)) c.kickOutbox()
-            return
-        }
-        val peer = c.chat.currentPeer() ?: return
-        val unread = try { c.chat.unreadMessages() } catch (e: Exception) { emptyList() }
-        Notifications.message(
-            this,
-            peerName = peer.name,
-            lines = if (c.settings.notificationPreview.value) unread.map { it.preview() to it.localAt } else null,
-            unread = unread.size.coerceAtLeast(1),
-        )
     }
 
     override fun onDestroy() {

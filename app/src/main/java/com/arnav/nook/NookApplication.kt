@@ -24,6 +24,10 @@ import com.arnav.nook.ui.theme.WallpaperNames
 import kotlinx.coroutines.Job
 import java.security.SecureRandom
 import com.arnav.nook.transport.RelayService
+import com.arnav.nook.transport.DirectLink
+import com.arnav.nook.data.Received
+import com.arnav.nook.data.db.hasMedia
+import com.arnav.nook.data.db.preview
 import com.arnav.nook.transport.ScheduleReceiver
 import com.arnav.nook.transport.Updater
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +61,9 @@ class NookApplication : Application() {
 
 enum class Connection { OFFLINE, CONNECTING, CONNECTED }
 
+/** ntfy.sh refuses attachments larger than this (encrypted size). */
+private const val RELAY_FILE_LIMIT = 15_000_000
+
 /** Holds the shared database, repositories and relay. Reach it from anywhere with context.appContainer. */
 class AppContainer(private val app: Application) {
 
@@ -71,6 +78,17 @@ class AppContainer(private val app: Application) {
     val voicePlayer by lazy { VoicePlayer(app) }
     val videoPrep = VideoPrep(app, photos)
     val relay = NtfyClient(settings)
+
+    /** The direct phone-to-phone link, used instead of the relay while it is open. */
+    val direct = DirectLink(app, appScope, object : DirectLink.Signals {
+        override fun relayConnected() = connection.value == Connection.CONNECTED
+        override suspend fun sendSignal(json: JSONObject): Boolean {
+            val env = chat.signalEnvelope(json) ?: return false
+            return relay.publish(env.topic, env.payload) is NtfyClient.PublishResult.Ok
+        }
+        override suspend fun onEnvelope(payload: String) = onReceived(chat.receive(null, payload))
+        override fun onFileStored() = kickMedia()
+    })
     val updater = Updater(app, settings)
 
     /** True while "Pair again" is showing the pairing screen over an existing chat. */
@@ -131,6 +149,17 @@ class AppContainer(private val app: Application) {
         }
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
+        // The direct link is wanted while the chat is on screen (and a few minutes after).
+        appScope.launch { chatVisible.collect { direct.setChatOpen(it) } }
+        appScope.launch {
+            direct.state.collect { s ->
+                ChatRepository.directLinkUp = s == DirectLink.State.DIRECT
+                if (s == DirectLink.State.DIRECT) {
+                    kickOutbox()
+                    kickMedia()
+                }
+            }
+        }
         // Housekeeping: remove disappeared messages and catch any scheduled message the alarm missed.
         appScope.launch {
             while (true) {
@@ -317,17 +346,48 @@ class AppContainer(private val app: Application) {
 
     /** Called while the user types. At most one signal every 8 seconds, and only if enabled. */
     fun onTyping() {
-        if (!settings.typingIndicator.value || connection.value != Connection.CONNECTED) return
+        if (!settings.typingIndicator.value) return
+        if (connection.value != Connection.CONNECTED && !direct.isUp) return
         val now = System.currentTimeMillis()
         if (now - lastTypingSent < 8_000L) return
         lastTypingSent = now
         appScope.launch {
             try {
                 val env = chat.typingEnvelope() ?: return@launch
-                relay.publish(env.topic, env.payload)
+                if (!direct.sendQuick(env.payload)) relay.publish(env.topic, env.payload)
             } catch (_: Exception) {
             }
         }
+    }
+
+    /** Acts on one envelope from the other phone, whether it came through the relay or directly. */
+    suspend fun onReceived(r: Received) {
+        when {
+            r.typing -> peerTypingUntil.value = System.currentTimeMillis() + 12_000L
+            r.stopTyping -> peerTypingUntil.value = 0L
+        }
+        r.profile?.let { onPeerProfile(it) }
+        r.theme?.let { onPeerTheme(it) }
+        r.signal?.let { s -> appScope.launch { direct.onSignal(s) } }
+        r.message?.let { m ->
+            if (m.hasMedia) kickMedia()
+            onNewMessage()
+        }
+    }
+
+    private suspend fun onNewMessage() {
+        if (chatVisible.value) {
+            if (chat.markRead(settings.readReceipts.value)) kickOutbox()
+            return
+        }
+        val peer = chat.currentPeer() ?: return
+        val unread = try { chat.unreadMessages() } catch (e: Exception) { emptyList() }
+        Notifications.message(
+            app,
+            peerName = peer.name,
+            lines = if (settings.notificationPreview.value) unread.map { it.preview() to it.localAt } else null,
+            unread = unread.size.coerceAtLeast(1),
+        )
     }
 
     /** Posts queued envelopes in order, one at a time, waiting politely when the relay pushes back. */
@@ -337,6 +397,12 @@ class AppContainer(private val app: Application) {
             if (item == null) {
                 sendProblem.value = null
                 withTimeoutOrNull(60_000L) { outboxKick.receive() }
+                continue
+            }
+            // Straight to the other phone when the direct link is open; the relay otherwise.
+            if (direct.isUp && direct.sendEnvelope(item.payload)) {
+                chat.markPosted(item)
+                sendProblem.value = null
                 continue
             }
             when (val r = relay.publish(item.topic, item.payload)) {
@@ -378,6 +444,20 @@ class AppContainer(private val app: Application) {
                         chat.failUpload(m.id, "Photo file missing")
                         continue@uploads
                     }
+                    // Over the direct link the file goes straight to their phone, with a bigger size limit.
+                    val hash = m.mediaHash
+                    if (direct.isUp && !hash.isNullOrBlank()) {
+                        val url = direct.sendFile(sealed, hash)
+                        if (url != null) {
+                            chat.completeUpload(m.id, url)
+                            kickOutbox()
+                            continue@uploads
+                        }
+                    }
+                    if (sealed.size > RELAY_FILE_LIMIT) {
+                        chat.failUpload(m.id, "Too big without a direct connection. Retry with the chat open on both phones.")
+                        continue@uploads
+                    }
                     when (val r = relay.uploadAttachment(sealed)) {
                         is NtfyClient.UploadResult.Ok -> {
                             chat.completeUpload(m.id, r.url)
@@ -395,6 +475,12 @@ class AppContainer(private val app: Application) {
                     val url = m.mediaUrl
                     if (url == null) {
                         chat.markGone(m.id)
+                        continue@downloads
+                    }
+                    if (url.startsWith(ChatRepository.DIRECT_URL_PREFIX)) {
+                        // Sent over the direct link: it's already on this phone (or was lost).
+                        val bytes = direct.takeFile(url)
+                        if (bytes != null) chat.completeDownload(m.id, bytes) else chat.markGone(m.id)
                         continue@downloads
                     }
                     when (val r = relay.download(url)) {

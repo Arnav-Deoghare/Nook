@@ -62,15 +62,18 @@ android {
             // (SQLCipher, Room, Tink, OkHttp, Compose, Media3) ship their own keep rules.
             isMinifyEnabled = true
             isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
+            // Phones only: leaves out the emulator (x86) copies of the native libraries, which
+            // WebRTC made large. Debug builds keep them so the emulator still works.
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         }
         debug {
             // Local testing only: -PnookMinify=true shrinks a debug build the same way, so the
             // shrunk app can be tried on a phone that has the debug build without reinstalling.
             if (project.hasProperty("nookMinify")) {
                 isMinifyEnabled = true
-                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+                proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             }
         }
     }
@@ -128,6 +131,7 @@ dependencies {
     // Crypto, relay, app lock
     implementation(libs.tink.android)
     implementation(libs.okhttp)
+    implementation(libs.webrtc.android)
     implementation(libs.androidx.biometric)
 
     // Voice notes and video: playback, and shrinking videos to fit the relay

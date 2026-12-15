@@ -34,6 +34,8 @@ class Received(
     val profile: PeerProfile? = null,
     /** Their phone changed the chat's look, which applies to both phones. */
     val theme: PeerTheme? = null,
+    /** An offer or answer for the direct link (see [com.arnav.nook.transport.DirectLink]). */
+    val signal: JSONObject? = null,
 )
 
 /** What their phone said about them: [photoUrl]/[photoKey]/[photoHash] are null when they have no photo. */
@@ -81,6 +83,11 @@ class PeerTheme(
  *                                        the chat's look, shared by both phones: dk = dark, a = accent,
  *                                        bs = bubble style, w = wallpaper, at = when it changed; u/k/h =
  *                                        the wallpaper photo (encrypted on the relay) when w is a photo.
+ *   {"t":"rt","k","sid","ts","sdp"}      direct link setup: k = "o" offer or "a" answer, sid = attempt id,
+ *                                        sdp = compressed WebRTC session description. Never shown in the chat.
+ *
+ * A photo's u is an https:// relay address, or "nookdirect:<hash>" when the file was pushed over the
+ * direct link and is already on the other phone.
  */
 class ChatRepository(private val db: NookDatabase, private val photos: PhotoStore) {
 
@@ -387,6 +394,24 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     }
 
     /**
+     * Builds a direct-link offer or answer to post straight away, ahead of anything queued (a late
+     * one is useless). Null if it's too big for one message. The ratchet copes if it is lost.
+     */
+    suspend fun signalEnvelope(json: JSONObject): OutboxEntity? = lock.withLock {
+        val payload = json.toString().toByteArray()
+        if (payload.size > Session.MAX_PLAINTEXT) return@withLock null
+        var out: OutboxEntity? = null
+        db.withTransaction {
+            val peer = peers.get() ?: return@withTransaction
+            val enc = Session.encrypt(peer.session(), payload)
+            peers.put(peer.with(enc.state))
+            out = OutboxEntity(topic = peer.outboxTopic, payload = b64(enc.envelope), messageId = null)
+            Unit
+        }
+        out
+    }
+
+    /**
      * Builds a "typing" envelope to post straight away (never queued: a late typing signal is
      * useless). The ratchet copes fine if this one is lost.
      */
@@ -421,18 +446,21 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
 
     // ---------------------------------------------------------------- receiving
 
-    /** Handles one relay event. Junk from strangers and duplicates are dropped silently. */
-    suspend fun receive(relayId: String, text: String): Received = lock.withLock {
+    /**
+     * Handles one relay event, or with [relayId] null one envelope from the direct link (which
+     * leaves the relay's resume point alone). Junk from strangers and duplicates are dropped silently.
+     */
+    suspend fun receive(relayId: String?, text: String): Received = lock.withLock {
         var result = Received()
         db.withTransaction {
             val peer = peers.get() ?: return@withTransaction
             val envelope = try { Base64.getDecoder().decode(text.trim()) } catch (e: IllegalArgumentException) { null }
             val dec = envelope?.let { Session.decrypt(peer.session(), it) }
             if (dec == null) {
-                peers.setLastRelayId(relayId)
+                if (relayId != null) peers.setLastRelayId(relayId)
                 return@withTransaction
             }
-            peers.put(peer.with(dec.state, relayId))
+            peers.put(peer.with(dec.state, relayId ?: peer.lastRelayId))
             val json = try { JSONObject(String(dec.plaintext)) } catch (e: Exception) { return@withTransaction }
             result = handle(json, peer)
             Unit
@@ -513,7 +541,9 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     waveform = json.optString("wf").ifBlank { null }?.let {
                         try { Base64.getDecoder().decode(it) } catch (e: Exception) { null }
                     },
-                    mediaState = if (key != null && key.size == 32 && url.startsWith("https://")) {
+                    mediaState = if (key != null && key.size == 32 &&
+                        (url.startsWith("https://") || url.startsWith(DIRECT_URL_PREFIX))
+                    ) {
                         MessageEntity.MEDIA_DOWNLOADING
                     } else {
                         MessageEntity.MEDIA_GONE
@@ -565,6 +595,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 val ts = json.optLong("ts")
                 return Received(typing = kotlin.math.abs(now - ts) < 20_000)
             }
+            "rt" -> return Received(signal = json)
         }
         return Received()
     }
@@ -654,7 +685,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     suspend fun sendMedia(media: MediaOut, caption: String, viewOnce: Boolean, replyTo: String?): Boolean {
         val text = caption.trim()
         if (!captionFits(text)) return false
-        if (media.plain.size > MAX_MEDIA_BYTES) return false
+        if (media.plain.size > maxMediaBytes()) return false
         val canViewOnce = media.kind == MessageEntity.KIND_PHOTO || media.kind == MessageEntity.KIND_VIDEO
         val once = viewOnce && canViewOnce
         val key = MediaCrypto.newKey()
@@ -837,6 +868,18 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
 
         /** The free relay takes files up to 15 MB; this leaves room for the encryption overhead. */
         const val MAX_MEDIA_BYTES = 14_500_000
+
+        /** While the direct link is up, bigger files can go straight to the other phone. */
+        const val MAX_DIRECT_MEDIA_BYTES = 49_000_000
+
+        /** Same as DirectLink.URL_PREFIX, kept here so the data layer doesn't depend on transport. */
+        const val DIRECT_URL_PREFIX = "nookdirect:"
+
+        /** Set by the direct link while it is open. */
+        @Volatile var directLinkUp = false
+
+        /** The largest file that can be sent right now. */
+        fun maxMediaBytes() = if (directLinkUp) MAX_DIRECT_MEDIA_BYTES else MAX_MEDIA_BYTES
 
         /** Choices offered in the UI, in seconds. */
         val DISAPPEAR_OPTIONS = listOf(0L, 3_600L, 86_400L, 604_800L, 2_592_000L)
