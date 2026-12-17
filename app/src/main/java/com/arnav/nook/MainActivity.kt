@@ -4,6 +4,12 @@ import android.graphics.Color
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.app.Activity
+import android.widget.Toast
+import com.arnav.nook.chat.InstagramLink
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import androidx.core.content.IntentCompat
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
@@ -145,6 +151,40 @@ open class MainActivity : FragmentActivity() {
 
         fun canAuthenticate(activity: FragmentActivity): Boolean =
             BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+}
+
+/**
+ * "Share to Nook" for links and text. An Instagram reel or post is sent straight away with a "Sent"
+ * toast, and this closes without showing anything, so you stay in Instagram. Anything else opens the
+ * chat with it ready to send, as before.
+ */
+class QuickShareActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.let { cleanSharedText(it) }?.takeIf { it.isNotBlank() }
+        if (text == null || InstagramLink.find(text) == null) {
+            startActivity(Intent(intent).setClass(this, MainActivity::class.java))
+            finish()
+            return
+        }
+        val app = applicationContext
+        val container = app.appContainer
+        container.startRelayIfPaired(this)
+        container.appScope.launch {
+            container.ready.first { it }
+            val peer = container.chat.currentPeer()
+            val sent = peer != null && container.chat.send(text)
+            if (sent) container.kickOutbox()
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    app,
+                    if (sent) "Sent to ${peer!!.name}" else "Couldn't send. Open Nook to try again.",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        finish()
     }
 }
 

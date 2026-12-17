@@ -160,6 +160,7 @@ private fun Paired(peer: PeerEntity) {
                 peer = peer,
                 onBack = { screen = Screen.Chat },
                 onShowMyCode = { screen = Screen.MyCode },
+                onSearch = { screen = Screen.Search },
             )
             Screen.MyCode -> MyCodeScreen(onBack = { screen = Screen.Chat })
             Screen.Search -> SearchScreen(peerName = peer.name, onBack = { screen = Screen.Chat }, onOpen = openInChat)

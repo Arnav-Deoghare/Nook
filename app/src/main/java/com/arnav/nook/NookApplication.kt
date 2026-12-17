@@ -28,7 +28,7 @@ import com.arnav.nook.transport.RelayService
 import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.data.Received
 import com.arnav.nook.data.db.hasMedia
-import com.arnav.nook.data.db.preview
+import com.arnav.nook.data.db.notificationText
 import com.arnav.nook.transport.ScheduleReceiver
 import com.arnav.nook.transport.Updater
 import kotlinx.coroutines.CoroutineScope
@@ -407,7 +407,7 @@ class AppContainer(private val app: Application) {
         Notifications.message(
             app,
             peerName = peer.name,
-            lines = if (settings.notificationPreview.value) unread.map { it.preview() to it.localAt } else null,
+            lines = if (settings.notificationPreview.value) unread.map { it.notificationText() to it.localAt } else null,
             unread = unread.size.coerceAtLeast(1),
         )
     }

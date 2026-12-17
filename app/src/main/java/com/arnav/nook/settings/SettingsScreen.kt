@@ -32,6 +32,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.core.content.IntentCompat
 import com.arnav.nook.chat.Avatar
 import com.arnav.nook.chat.PeerAvatar
+import com.arnav.nook.chat.PhotoViewer
+import com.arnav.nook.chat.SharedTabs
+import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.kind
+import com.arnav.nook.chat.isKeyboardImage
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import com.arnav.nook.chat.TailedBubbleShape
 import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.transport.Notifications
@@ -145,7 +153,7 @@ fun Header(title: String, onBack: () -> Unit) {
 }
 
 @Composable
-fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Unit) {
+fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Unit, onSearch: () -> Unit) {
     val context = LocalContext.current
     val container = context.appContainer
     val s = container.settings
@@ -272,15 +280,49 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
         }
     }
 
+    // Settings, Customize (the shared look) and Media (what you've sent each other).
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var viewingId by remember { mutableStateOf<String?>(null) }
+    val allMessages by container.chat.chatMessages.collectAsState(initial = emptyList())
+    val messages = remember(allMessages) {
+        val t = System.currentTimeMillis()
+        allMessages.filter { m -> m.expireAt.let { it == null || it > t } }
+    }
+
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             Modifier
                 .fillMaxSize()
                 .screenPadding()
-                .verticalScroll(rememberScrollState())
         ) {
             Header("Settings", onBack)
+            TabRow(
+                selectedTabIndex = tab,
+                containerColor = MaterialTheme.colorScheme.background,
+                contentColor = MaterialTheme.colorScheme.onBackground,
+            ) {
+                listOf("Settings", "Customize", "Media").forEachIndexed { i, label ->
+                    Tab(selected = tab == i, onClick = { tab = i }, text = { Text(label) })
+                }
+            }
+            when (tab) {
+            0 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             ProfileCard(peer)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                QuickAction(Icons.Filled.Search, "Search", onSearch)
+                QuickAction(NookIcons.BellOff, if (muteUntil > System.currentTimeMillis()) "Muted" else "Mute") { mutePicker = true }
+                QuickAction(Icons.Filled.Share, "My code", onShowMyCode)
+            }
+
+            Group("This chat") {
+                Item(NookIcons.Palette, "Customize", "Theme, accent and wallpaper") { tab = 1 }
+                Item(
+                    icon = NookIcons.Clock,
+                    title = "Disappearing messages",
+                    subtitle = ChatRepository.disappearLabel(peer.disappearSeconds),
+                    onClick = { autoDeletePicker = true },
+                )
+            }
 
             Group("Your profile") {
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
@@ -366,12 +408,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     }
                 }
                 Toggle(NookIcons.Camera, "Block screenshots", blockScreenshots, s::setBlockScreenshots)
-                Item(
-                    icon = NookIcons.Clock,
-                    title = "Disappearing messages",
-                    subtitle = ChatRepository.disappearLabel(peer.disappearSeconds),
-                    onClick = { autoDeletePicker = true },
-                )
             }
 
             Group("Messages") {
@@ -435,34 +471,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                         }
                     }
                 }
-            }
-
-            Group("Appearance") {
-                // The whole look is shared with them: changing any of it changes it on their phone too.
-                Toggle(NookIcons.Moon, "Dark theme", dark) { s.setDark(it); container.themeChanged() }
-                SectionLabel(NookIcons.Palette, "Accent colour", Accents.getOrNull(accent)?.name.orEmpty())
-                AccentPicker(selected = accent, dark = dark, onPick = { s.setAccent(it); container.themeChanged() })
-                SectionLabel(NookIcons.ChatBubble, "Bubble style", if (bubbleStyle == 1) "Tailed" else "Rounded")
-                BubbleStylePicker(selected = bubbleStyle, onPick = { s.setBubbleStyle(it); container.themeChanged() })
-                SectionLabel(NookIcons.Gallery, "Chat wallpaper", when {
-                    wallpaper == SettingsStore.WALLPAPER_PHOTO -> "Your photo"
-                    else -> WallpaperNames.getOrNull(wallpaper) ?: "Plain"
-                })
-                WallpaperPicker(
-                    selected = wallpaper,
-                    photo = wallpaperPhoto?.asImageBitmap(),
-                    dark = dark,
-                    onPick = { id ->
-                        s.setWallpaper(id)
-                        container.photos.deleteWallpaper()
-                        container.wallpaperPhoto.value = null
-                        container.themeChanged()
-                    },
-                    onPickPhoto = {
-                        wallpaperPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                )
-                Spacer(Modifier.height(8.dp))
             }
 
             // Battery only shows when Nook is restricted. The relay server is technical (and changing
@@ -611,6 +619,50 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 }
             }
             Spacer(Modifier.height(32.dp))
+            }
+            1 -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            Group("Appearance") {
+                // The whole look is shared with them: changing any of it changes it on their phone too.
+                Toggle(NookIcons.Moon, "Dark theme", dark) { s.setDark(it); container.themeChanged() }
+                SectionLabel(NookIcons.Palette, "Accent colour", Accents.getOrNull(accent)?.name.orEmpty())
+                AccentPicker(selected = accent, dark = dark, onPick = { s.setAccent(it); container.themeChanged() })
+                SectionLabel(NookIcons.ChatBubble, "Bubble style", if (bubbleStyle == 1) "Tailed" else "Rounded")
+                BubbleStylePicker(selected = bubbleStyle, onPick = { s.setBubbleStyle(it); container.themeChanged() })
+                SectionLabel(NookIcons.Gallery, "Chat wallpaper", when {
+                    wallpaper == SettingsStore.WALLPAPER_PHOTO -> "Your photo"
+                    else -> WallpaperNames.getOrNull(wallpaper) ?: "Plain"
+                })
+                WallpaperPicker(
+                    selected = wallpaper,
+                    photo = wallpaperPhoto?.asImageBitmap(),
+                    dark = dark,
+                    onPick = { id ->
+                        s.setWallpaper(id)
+                        container.photos.deleteWallpaper()
+                        container.wallpaperPhoto.value = null
+                        container.themeChanged()
+                    },
+                    onPickPhoto = {
+                        wallpaperPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            Spacer(Modifier.height(32.dp))
+            }
+            else -> SharedTabs(messages, peer.name, onOpenMedia = { viewingId = it.id })
+            }
+        }
+
+        val viewing = viewingId?.let { id -> messages.firstOrNull { it.id == id } }
+        if (viewing != null) {
+            val album = remember(messages) {
+                messages.filter {
+                    !it.deleted && !it.viewOnce && it.mediaFile != null && !it.isKeyboardImage &&
+                        (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
+                }
+            }
+            PhotoViewer(m = viewing, peerName = peer.name, onClose = { viewingId = null }, album = album)
         }
     }
 
@@ -884,6 +936,21 @@ private fun ProfileCard(peer: PeerEntity) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun QuickAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+    Column(
+        Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(26.dp))
+        Spacer(Modifier.height(6.dp))
+        Text(label, style = MaterialTheme.typography.labelLarge)
     }
 }
 

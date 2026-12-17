@@ -1,6 +1,7 @@
 package com.arnav.nook.data.db
 
 import androidx.room.ColumnInfo
+import com.arnav.nook.chat.InstagramLink
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -185,6 +186,7 @@ val MessageEntity.hasMedia: Boolean get() = kind != MessageEntity.KIND_NONE
 
 /** Short text for notifications, reply quotes and search results. */
 fun MessageEntity.preview(): String {
+    sharedLink()?.let { return "🎬 " + it.label() }
     // A shared Instagram link can carry the post's caption after "#c="; that isn't shown here.
     val caption = body.replace(CARRIED_CAPTION, "").takeIf { it.isNotBlank() }
     return when (kind) {
@@ -196,4 +198,16 @@ fun MessageEntity.preview(): String {
     }
 }
 
-private val CARRIED_CAPTION = Regex("""(?<=instagram\.com/\S{0,80})#c=\S*""", RegexOption.IGNORE_CASE)
+/** Notification line: "Sent a reel by @poster" for a shared reel or post, else [preview]. */
+fun MessageEntity.notificationText(): String =
+    sharedLink()?.let { "Sent a " + it.label().replaceFirstChar { c -> c.lowercase() } } ?: preview()
+
+/** The Instagram reel or post this message shares, sent as a photo of its preview or as plain text. */
+private fun MessageEntity.sharedLink(): InstagramLink? =
+    if (kind == MessageEntity.KIND_PHOTO || kind == MessageEntity.KIND_NONE) InstagramLink.find(body) else null
+
+/** "Reel by @poster", plus anything the sender wrote with the link. */
+private fun InstagramLink.label(): String =
+    kind + (account?.let { " by @$it" } ?: "") + (caption.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "")
+
+private val CARRIED_CAPTION =Regex("""(?<=instagram\.com/\S{0,80})#c=\S*""", RegexOption.IGNORE_CASE)

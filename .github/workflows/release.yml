@@ -16,6 +16,9 @@
 #   NOOK_STORE_PASSWORD   the keystore password
 #   NOOK_KEY_ALIAS        the key alias
 #   NOOK_KEY_PASSWORD     the key password
+# Optional:
+#   NOOK_KLIPY_KEY        KLIPY key for sticker and GIF search. It's built into the APK (anyone with
+#                         the APK can extract it). Without it, the Search tab says it needs a key.
 # Only the publish job reads them, and only on pushes to develop or main; pull requests never can.
 # Tags created here use the workflow's own token, which doesn't start another run.
 
@@ -104,6 +107,7 @@ jobs:
           NOOK_STORE_PASSWORD: ${{ secrets.NOOK_STORE_PASSWORD }}
           NOOK_KEY_ALIAS: ${{ secrets.NOOK_KEY_ALIAS }}
           NOOK_KEY_PASSWORD: ${{ secrets.NOOK_KEY_PASSWORD }}
+          NOOK_KLIPY_KEY: ${{ secrets.NOOK_KLIPY_KEY }}
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease \

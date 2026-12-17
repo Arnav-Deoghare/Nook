@@ -223,6 +223,15 @@ fun Composer(
             // "Replying to Sam" in small bold text, the message in one grey line, and an X.
             Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    rememberQuoteThumb(if (editing == null) replyingTo else null)?.let {
+                        Image(
+                            it,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                    }
                     Column(Modifier.weight(1f)) {
                         val title = when {
                             editing != null -> "Editing message"

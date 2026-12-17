@@ -205,6 +205,22 @@ fun MediaFilesScreen(
     onBack: () -> Unit,
     onOpenMedia: (MessageEntity) -> Unit,
 ) {
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                PeerAvatar(peerName, 32.dp, clickable = false)
+                Spacer(Modifier.width(10.dp))
+                Text(peerName, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            SharedTabs(messages, peerName, onOpenMedia)
+        }
+    }
+}
+
+/** Images, Reels (Instagram links), Docs and Links shared in the chat, each in its own tab. */
+@Composable
+fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (MessageEntity) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -216,24 +232,18 @@ fun MediaFilesScreen(
         }
     }
     val files = remember(shown) { shown.filter { it.kind == MessageEntity.KIND_FILE } }
-    val links = remember(shown) {
+    val allLinks = remember(shown) {
         shown.filter { !it.hasMedia }.flatMap { m -> findLinks(m.body).map { m to it } }
     }
+    val (reels, links) = remember(allLinks) { allLinks.partition { (_, url) -> InstagramLink.find(url) != null } }
 
-    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
-                PeerAvatar(peerName, 32.dp, clickable = false)
-                Spacer(Modifier.width(10.dp))
-                Text(peerName, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+    Column(Modifier.fillMaxSize()) {
             TabRow(
                 selectedTabIndex = tab,
                 containerColor = MaterialTheme.colorScheme.background,
                 contentColor = MaterialTheme.colorScheme.onBackground,
             ) {
-                listOf("Media" to media.size, "Files" to files.size, "Links" to links.size).forEachIndexed { i, (label, n) ->
+                listOf("Images" to media.size, "Reels" to reels.size, "Docs" to files.size, "Links" to links.size).forEachIndexed { i, (label, n) ->
                     Tab(
                         selected = tab == i,
                         onClick = { tab = i },
@@ -253,7 +263,7 @@ fun MediaFilesScreen(
                         gridItems(media, key = { it.id }) { m -> MediaTile(m) { onOpenMedia(m) } }
                     }
                 }
-                1 -> if (files.isEmpty()) Hint("Files you send each other show up here.") else {
+                2 -> if (files.isEmpty()) Hint("Files you send each other show up here.") else {
                     LazyColumn(Modifier.fillMaxSize()) {
                         items(files, key = { it.id }) { m ->
                             SharedRow(
@@ -274,9 +284,11 @@ fun MediaFilesScreen(
                         }
                     }
                 }
-                else -> if (links.isEmpty()) Hint("Links you send each other, like reels, show up here.") else {
+                else -> if ((if (tab == 1) reels else links).isEmpty()) {
+                    Hint(if (tab == 1) "Reels and posts you send each other show up here." else "Links you send each other show up here.")
+                } else {
                     LazyColumn(Modifier.fillMaxSize()) {
-                        items(links, key = { (m, url) -> m.id + url }) { (m, url) ->
+                        items(if (tab == 1) reels else links, key = { (m, url) -> m.id + url }) { (m, url) ->
                             val ig = remember(url) { InstagramLink.find(url) }
                             SharedRow(
                                 icon = {
@@ -308,7 +320,6 @@ fun MediaFilesScreen(
                     }
                 }
             }
-        }
     }
 }
 

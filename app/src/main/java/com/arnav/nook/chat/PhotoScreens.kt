@@ -238,6 +238,7 @@ fun PhotoComposeScreen(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .blockTouchesBelow()
     ) {
         val bmp = edited ?: preview
         when {
@@ -373,6 +374,19 @@ fun PhotoComposeScreen(
     }
 }
 
+/**
+ * For full-screen layers drawn over the chat: takes every touch that no button here used, so a tap
+ * on an empty or disabled spot can't fall through to the chat's header (its ⋮ menu) underneath.
+ */
+internal fun Modifier.blockTouchesBelow(): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        do {
+            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
+            event.changes.forEach { it.consume() }
+        } while (event.changes.any { it.pressed })
+    }
+}
+
 /** Where a picture of [w] x [h] lands when fitted (letterboxed) into [box]. */
 private fun fitRect(box: IntSize, w: Int, h: Int): Rect {
     if (box.width == 0 || box.height == 0 || w == 0 || h == 0) return Rect.Zero
@@ -410,6 +424,7 @@ private fun CropEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () ->
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .blockTouchesBelow()
             .onSizeChanged { box = it }
     ) {
         Image(
@@ -501,6 +516,7 @@ private fun DrawEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () ->
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .blockTouchesBelow()
             .onSizeChanged { box = it }
     ) {
         Image(
@@ -667,6 +683,7 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit, album: 
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .blockTouchesBelow()
     ) {
         HorizontalPager(
             state = pager,

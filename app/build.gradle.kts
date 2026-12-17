@@ -15,11 +15,12 @@ val releaseSigning = Properties().apply {
 }
 
 // KLIPY sticker and GIF search key, from local.properties (gitignored): NOOK_KLIPY_KEY=...
+// or, on GitHub Actions, the NOOK_KLIPY_KEY secret (see .github/workflows/release.yml).
 // Without it the panel's Search tab says so and makes no calls.
-val klipyKey = Properties().apply {
+val klipyKey = (Properties().apply {
     val f = rootProject.file("local.properties")
     if (f.exists()) f.inputStream().use { load(it) }
-}.getProperty("NOOK_KLIPY_KEY", "").trim()
+}.getProperty("NOOK_KLIPY_KEY") ?: System.getenv("NOOK_KLIPY_KEY") ?: "").trim()
 
 android {
     namespace = "com.arnav.nook"

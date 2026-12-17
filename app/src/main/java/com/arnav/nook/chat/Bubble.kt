@@ -632,12 +632,7 @@ private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean
     }
     val unavailable = quoted == null || quoted.deleted
     val text = if (unavailable) "Message unavailable" else quoted!!.preview()
-    val container = LocalContext.current.appContainer
-    val thumb = remember(quoted?.id, quoted?.thumb) {
-        quoted?.takeIf {
-            !it.deleted && !it.viewOnce && (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
-        }?.let { container.photos.thumbBitmap(it.thumb)?.asImageBitmap() }
-    }
+    val thumb = rememberQuoteThumb(quoted)
     val quoteShape = RoundedCornerShape(18.dp)
     val quoteFg = if (quoted?.outgoing == true) colors.onMine else colors.onTheirs
 
@@ -672,22 +667,20 @@ private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean
                     .alpha(0.6f)
                     .clip(quoteShape)
                     .then(
-                        when {
-                            thumb != null -> Modifier
-                            quoted?.outgoing == true -> Modifier.background(Brush.linearGradient(colors.mine), quoteShape)
-                            else -> Modifier.background(colors.theirs, quoteShape)
-                        }
+                        if (quoted?.outgoing == true) Modifier.background(Brush.linearGradient(colors.mine), quoteShape)
+                        else Modifier.background(colors.theirs, quoteShape)
                     )
                     .clickable(enabled = !unavailable, onClick = onClick),
             ) {
-                if (thumb != null) {
-                    Image(
-                        thumb,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.size(width = 88.dp, height = 110.dp),
-                    )
-                } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (thumb != null) {
+                        Image(
+                            thumb,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.padding(start = 6.dp).size(40.dp).clip(RoundedCornerShape(12.dp)),
+                        )
+                    }
                     Text(
                         text,
                         style = MaterialTheme.typography.bodyMedium,
@@ -701,6 +694,24 @@ private fun ReplyContext(quoted: MessageEntity?, peerName: String, mine: Boolean
             if (mine) { Spacer(Modifier.width(6.dp)); bar() }
         }
     }
+}
+
+/**
+ * A small picture of a quoted photo, video or reel for reply quotes: the photo itself scaled down
+ * once it's on this phone, the tiny preview until then. Null for anything else or view-once.
+ */
+@Composable
+fun rememberQuoteThumb(m: MessageEntity?): ImageBitmap? {
+    val container = LocalContext.current.appContainer
+    val usable = m?.takeIf {
+        !it.deleted && !it.viewOnce && (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
+    }
+    val small = remember(usable?.id, usable?.thumb) { container.photos.thumbBitmap(usable?.thumb)?.asImageBitmap() }
+    val sharp by androidx.compose.runtime.produceState<ImageBitmap?>(null, usable?.id, usable?.mediaState) {
+        value = usable?.takeIf { it.kind == MessageEntity.KIND_PHOTO }
+            ?.let { runCatching { container.photos.bitmap(it, full = false) }.getOrNull()?.asImageBitmap() }
+    }
+    return sharp ?: small
 }
 
 /** An Instagram reel or post link found in a message, with whatever else the sender wrote. */

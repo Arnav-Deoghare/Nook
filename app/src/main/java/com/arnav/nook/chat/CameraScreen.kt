@@ -276,6 +276,7 @@ fun CameraScreen(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .blockTouchesBelow()
     ) {
         if (granted) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
