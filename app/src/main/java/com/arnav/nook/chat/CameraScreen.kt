@@ -79,6 +79,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.arnav.nook.ui.NookIcons
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.VideoPrep
 import kotlinx.coroutines.delay
@@ -118,6 +119,10 @@ fun CameraScreen(
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { micGranted = it }
 
     var front by remember { mutableStateOf(false) }
+    // Flash: off, auto or on. Photos use it as a flash; videos keep the light on while recording ("on" only).
+    var flashMode by rememberSaveable { mutableStateOf(ImageCapture.FLASH_MODE_OFF) }
+    var camera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
+    val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
     var busy by remember { mutableStateOf(false) }
     val flash = remember { Animatable(0f) }
     val previewView = remember { PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER } }
@@ -159,12 +164,12 @@ fun CameraScreen(
                 try {
                     p.unbindAll()
                     videoReady = try {
-                        p.bindToLifecycle(lifecycleOwner, selector, preview, capture, videoCapture)
+                        camera = p.bindToLifecycle(lifecycleOwner, selector, preview, capture, videoCapture)
                         true
                     } catch (e: Exception) {
                         // A few older phones can't do photo and video at once: photos only, then.
                         p.unbindAll()
-                        p.bindToLifecycle(lifecycleOwner, selector, preview, capture)
+                        camera = p.bindToLifecycle(lifecycleOwner, selector, preview, capture)
                         false
                     }
                 } catch (e: Exception) {
@@ -179,6 +184,12 @@ fun CameraScreen(
             discardRecording = true
             recording?.stop()
         }
+    }
+
+    LaunchedEffect(flashMode) { capture.flashMode = flashMode }
+    // For video the flash is a steady light, on only while recording.
+    LaunchedEffect(recording != null, camera) {
+        if (hasFlash) camera?.cameraControl?.enableTorch(recording != null && flashMode == ImageCapture.FLASH_MODE_ON)
     }
 
     // The timer while recording, and the automatic stop at the video limit.
@@ -296,6 +307,30 @@ fun CameraScreen(
                 .padding(8.dp)
                 .align(Alignment.TopStart),
         ) { Icon(Icons.Filled.Close, contentDescription = "Close camera", tint = Color.White) }
+
+        if (granted && hasFlash) {
+            IconButton(
+                onClick = {
+                    flashMode = when (flashMode) {
+                        ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+                        ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                        else -> ImageCapture.FLASH_MODE_OFF
+                    }
+                },
+                enabled = recording == null,
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .padding(8.dp)
+                    .align(Alignment.TopEnd)
+                    .background(Color.White.copy(alpha = 0.15f), CircleShape),
+            ) {
+                when (flashMode) {
+                    ImageCapture.FLASH_MODE_AUTO -> Icon(NookIcons.FlashAuto, contentDescription = "Flash: auto", tint = Color.White)
+                    ImageCapture.FLASH_MODE_ON -> Icon(NookIcons.FlashOn, contentDescription = "Flash: on", tint = Color(0xFFFFD60A))
+                    else -> Icon(NookIcons.FlashOff, contentDescription = "Flash: off", tint = Color.White)
+                }
+            }
+        }
 
         if (granted) {
             val isRecording = recording != null

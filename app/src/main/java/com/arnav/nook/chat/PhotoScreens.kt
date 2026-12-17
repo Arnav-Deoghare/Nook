@@ -92,6 +92,26 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.PhotoStore
+import com.arnav.nook.ui.NookIcons
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
@@ -131,15 +151,24 @@ fun PhotoComposeScreen(
     var progress by remember { mutableStateOf(0) }
     var note by remember { mutableStateOf<String?>(null) }
     val isVideo = source is PhotoSource.Video
+    // Videos can go without their sound. Changing it prepares the video again.
+    var muted by remember { mutableStateOf(false) }
+    // The photo after cropping or drawing; null while it's untouched.
+    var edited by remember { mutableStateOf<Bitmap?>(null) }
+    var editor by remember { mutableStateOf<String?>(null) } // "crop" or "draw"
+    var sending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
-    LaunchedEffect(source) {
+    LaunchedEffect(source, muted) {
         try {
             when (source) {
                 is PhotoSource.Video -> {
                     if (container.videoPrep.durationOf(source.uri) > VideoPrep.MAX_MS) {
                         note = "Videos are limited to 1 minute, so only the first minute will be sent."
                     }
-                    val v = container.videoPrep.prepare(source.uri) { progress = it }
+                    prepared = null
+                    progress = 0
+                    val v = container.videoPrep.prepare(source.uri, muted) { progress = it }
                     preview = v.poster
                     prepared = ChatRepository.MediaOut(
                         MessageEntity.KIND_VIDEO, v.bytes, v.width, v.height, v.durationMs,
@@ -168,15 +197,49 @@ fun PhotoComposeScreen(
     }
     BackHandler(onBack = onCancel)
     val tooLong = !container.chat.captionFits(caption)
-    val canSend = prepared != null && !tooLong
-    val send = { prepared?.let { if (!tooLong) onSend(it, caption, viewOnce) } }
+    val canSend = prepared != null && !tooLong && !sending
+    val send = {
+        val ready = prepared
+        val changed = edited
+        if (ready != null && !tooLong && !sending) {
+            if (changed == null) {
+                onSend(ready, caption, viewOnce)
+            } else {
+                sending = true
+                scope.launch {
+                    try {
+                        val p = container.photos.prepare(changed)
+                        onSend(
+                            ChatRepository.MediaOut(MessageEntity.KIND_PHOTO, p.jpeg, p.width, p.height, thumb = p.thumb, mime = "image/jpeg"),
+                            caption, viewOnce,
+                        )
+                    } catch (e: Exception) {
+                        sending = false
+                        Toast.makeText(context, "Couldn't prepare the edited photo", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    val original = preview
+    when {
+        editor == "crop" && original != null -> {
+            CropEditor(edited ?: original, onDone = { edited = it; editor = null }, onCancel = { editor = null })
+            return
+        }
+        editor == "draw" && original != null -> {
+            DrawEditor(edited ?: original, onDone = { edited = it; editor = null }, onCancel = { editor = null })
+            return
+        }
+    }
 
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        val bmp = preview
+        val bmp = edited ?: preview
         when {
             bmp != null -> Image(
                 bitmap = bmp.asImageBitmap(),
@@ -213,6 +276,31 @@ fun PhotoComposeScreen(
                 .padding(8.dp)
                 .align(Alignment.TopStart),
         ) { Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = Color.White) }
+
+        Row(
+            Modifier
+                .statusBarsPadding()
+                .padding(8.dp)
+                .align(Alignment.TopEnd),
+        ) {
+            val round = Modifier.padding(start = 6.dp).background(Color.Black.copy(alpha = 0.45f), CircleShape)
+            if (isVideo) {
+                IconButton(onClick = { muted = !muted }, modifier = round) {
+                    Icon(
+                        if (muted) NookIcons.VolumeOff else NookIcons.VolumeUp,
+                        contentDescription = if (muted) "Sound off: tap to send with sound" else "Sound on: tap to send without sound",
+                        tint = Color.White,
+                    )
+                }
+            } else if (bmp != null) {
+                IconButton(onClick = { editor = "crop" }, modifier = round) {
+                    Icon(NookIcons.Crop, contentDescription = "Crop", tint = Color.White)
+                }
+                IconButton(onClick = { editor = "draw" }, modifier = round) {
+                    Icon(Icons.Filled.Edit, contentDescription = "Draw", tint = Color.White)
+                }
+            }
+        }
 
         Column(
             Modifier
@@ -285,6 +373,225 @@ fun PhotoComposeScreen(
     }
 }
 
+/** Where a picture of [w] x [h] lands when fitted (letterboxed) into [box]. */
+private fun fitRect(box: IntSize, w: Int, h: Int): Rect {
+    if (box.width == 0 || box.height == 0 || w == 0 || h == 0) return Rect.Zero
+    val s = minOf(box.width.toFloat() / w, box.height.toFloat() / h)
+    val left = (box.width - w * s) / 2
+    val top = (box.height - h * s) / 2
+    return Rect(left, top, left + w * s, top + h * s)
+}
+
+/** Cancel and Done along the top of the crop and draw screens. */
+@Composable
+private fun EditorBar(title: String, onCancel: () -> Unit, onDone: () -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = Color.White) }
+        Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+        TextButton(onClick = onDone) { Text("Done", color = Color.White, fontWeight = FontWeight.Bold) }
+    }
+}
+
+/** Drag the corners (or the middle, to move it) to choose what part of the photo to keep. */
+@Composable
+private fun CropEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    // The part kept, as fractions of the photo's width and height.
+    var crop by remember { mutableStateOf(Rect(0f, 0f, 1f, 1f)) }
+    val reach = with(LocalDensity.current) { 40.dp.toPx() }
+    BackHandler(onBack = onCancel)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onSizeChanged { box = it }
+    ) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = "Photo to crop",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        val fit = fitRect(box, bitmap.width, bitmap.height)
+        fun onScreen(c: Rect) = Rect(
+            fit.left + c.left * fit.width, fit.top + c.top * fit.height,
+            fit.left + c.right * fit.width, fit.top + c.bottom * fit.height,
+        )
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(fit) {
+                    if (fit.isEmpty) return@pointerInput
+                    var grab = 0 // 1-4: a corner, 5: the whole box
+                    detectDragGestures(
+                        onDragStart = { p ->
+                            val r = onScreen(crop)
+                            grab = when {
+                                (p - r.topLeft).getDistance() < reach -> 1
+                                (p - r.topRight).getDistance() < reach -> 2
+                                (p - r.bottomLeft).getDistance() < reach -> 3
+                                (p - r.bottomRight).getDistance() < reach -> 4
+                                r.contains(p) -> 5
+                                else -> 0
+                            }
+                        },
+                    ) { change, drag ->
+                        change.consume()
+                        val dx = drag.x / fit.width
+                        val dy = drag.y / fit.height
+                        val min = 0.1f
+                        val c = crop
+                        crop = when (grab) {
+                            1 -> c.copy(left = (c.left + dx).coerceIn(0f, c.right - min), top = (c.top + dy).coerceIn(0f, c.bottom - min))
+                            2 -> c.copy(right = (c.right + dx).coerceIn(c.left + min, 1f), top = (c.top + dy).coerceIn(0f, c.bottom - min))
+                            3 -> c.copy(left = (c.left + dx).coerceIn(0f, c.right - min), bottom = (c.bottom + dy).coerceIn(c.top + min, 1f))
+                            4 -> c.copy(right = (c.right + dx).coerceIn(c.left + min, 1f), bottom = (c.bottom + dy).coerceIn(c.top + min, 1f))
+                            5 -> c.translate(dx.coerceIn(-c.left, 1f - c.right), dy.coerceIn(-c.top, 1f - c.bottom))
+                            else -> c
+                        }
+                    }
+                }
+        ) {
+            if (fit.isEmpty) return@Canvas
+            val r = onScreen(crop)
+            val dim = Color.Black.copy(alpha = 0.6f)
+            drawRect(dim, Offset.Zero, Size(size.width, r.top))
+            drawRect(dim, Offset(0f, r.bottom), Size(size.width, size.height - r.bottom))
+            drawRect(dim, Offset(0f, r.top), Size(r.left, r.height))
+            drawRect(dim, Offset(r.right, r.top), Size(size.width - r.right, r.height))
+            drawRect(Color.White, r.topLeft, r.size, style = Stroke(2.dp.toPx()))
+            for (corner in listOf(r.topLeft, r.topRight, r.bottomLeft, r.bottomRight)) {
+                drawCircle(Color.White, 9.dp.toPx(), corner)
+            }
+        }
+        EditorBar("Crop", onCancel, onDone = {
+            val x = (crop.left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+            val y = (crop.top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+            val w = (crop.width * bitmap.width).toInt().coerceIn(1, bitmap.width - x)
+            val h = (crop.height * bitmap.height).toInt().coerceIn(1, bitmap.height - y)
+            onDone(Bitmap.createBitmap(bitmap, x, y, w, h))
+        }, modifier = Modifier.background(Color.Black.copy(alpha = 0.4f)))
+    }
+}
+
+/** One marker line, in the photo's own pixels. */
+private class MarkerLine(val color: Color, val width: Float, val points: List<Offset>)
+
+private val MARKER_COLORS = listOf(
+    Color.White, Color.Black, Color(0xFFFF3B30), Color(0xFFFF9500), Color(0xFFFFCC00),
+    Color(0xFF34C759), Color(0xFF0A84FF), Color(0xFFAF52DE), Color(0xFFFF2D55),
+)
+
+/** Draw on the photo with a coloured marker. */
+@Composable
+private fun DrawEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    val lines = remember { mutableStateListOf<MarkerLine>() }
+    val current = remember { mutableStateListOf<Offset>() }
+    var color by remember { mutableStateOf(Color(0xFFFF3B30)) }
+    val markerPx = with(LocalDensity.current) { 6.dp.toPx() }
+    BackHandler(onBack = onCancel)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onSizeChanged { box = it }
+    ) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = "Photo to draw on",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        val fit = fitRect(box, bitmap.width, bitmap.height)
+        val scale = if (fit.isEmpty) 1f else fit.width / bitmap.width
+        fun toPhoto(p: Offset) = Offset((p.x - fit.left) / scale, (p.y - fit.top) / scale)
+        fun finish() {
+            if (current.size > 1) lines.add(MarkerLine(color, markerPx / scale, current.toList()))
+            current.clear()
+        }
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(fit) {
+                    if (fit.isEmpty) return@pointerInput
+                    detectDragGestures(
+                        onDragStart = { p -> current.clear(); current.add(toPhoto(p)) },
+                        onDragEnd = { finish() },
+                        onDragCancel = { finish() },
+                    ) { change, _ ->
+                        change.consume()
+                        current.add(toPhoto(change.position))
+                    }
+                }
+        ) {
+            fun draw(c: Color, w: Float, pts: List<Offset>) {
+                if (pts.size < 2) return
+                val path = Path().apply {
+                    moveTo(fit.left + pts[0].x * scale, fit.top + pts[0].y * scale)
+                    for (pt in pts.drop(1)) lineTo(fit.left + pt.x * scale, fit.top + pt.y * scale)
+                }
+                drawPath(path, c, style = Stroke(w * scale, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            lines.forEach { draw(it.color, it.width, it.points) }
+            draw(color, markerPx / scale, current.toList())
+        }
+        EditorBar("Draw", onCancel, onDone = { onDone(if (lines.isEmpty()) bitmap else bake(bitmap, lines)) })
+        Row(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .navigationBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { if (lines.isNotEmpty()) lines.removeAt(lines.lastIndex) }, enabled = lines.isNotEmpty()) {
+                Icon(NookIcons.Undo, contentDescription = "Undo", tint = if (lines.isEmpty()) Color.White.copy(alpha = 0.4f) else Color.White)
+            }
+            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceEvenly) {
+                for (c in MARKER_COLORS) {
+                    val picked = c == color
+                    Box(
+                        Modifier
+                            .size(if (picked) 30.dp else 24.dp)
+                            .clip(CircleShape)
+                            .background(c)
+                            .border(2.dp, if (picked) Color.White else Color.White.copy(alpha = 0.5f), CircleShape)
+                            .clickable(onClickLabel = "Marker colour") { color = c },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** The photo with the marker lines painted in. */
+private fun bake(bitmap: Bitmap, lines: List<MarkerLine>): Bitmap {
+    val out = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+    val canvas = android.graphics.Canvas(out)
+    for (l in lines) {
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = l.color.toArgb()
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = l.width
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeJoin = android.graphics.Paint.Join.ROUND
+        }
+        val path = android.graphics.Path()
+        path.moveTo(l.points[0].x, l.points[0].y)
+        for (pt in l.points.drop(1)) path.lineTo(pt.x, pt.y)
+        canvas.drawPath(path, paint)
+    }
+    return out
+}
+
 /** A "1" in a circle. Tapping it pops, spins and fills in when view-once is on. */
 @Composable
 fun ViewOnceToggle(on: Boolean, onToggle: () -> Unit) {
@@ -328,19 +635,19 @@ fun isEnter(old: String, new: String): Boolean =
     new.length == old.length + 1 && new.count { it == '\n' } == old.count { it == '\n' } + 1
 
 /**
- * Full-screen photo with pinch-to-zoom. A view-once photo is destroyed when this closes, and
- * screenshots are blocked while it's open.
+ * Full-screen photos and videos with pinch-to-zoom; swipe sideways through the rest of [album]
+ * (the chat's photos and videos, oldest first). A view-once photo is shown on its own, is destroyed
+ * when this closes, and screenshots are blocked while it's open.
  */
 @Composable
-fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
+fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit, album: List<MessageEntity> = emptyList()) {
     val context = LocalContext.current
     val container = context.appContainer
     val scope = rememberCoroutineScope()
-    val isVideo = m.kind == MessageEntity.KIND_VIDEO
-    val bitmap by produceState<Bitmap?>(null, m.id) { if (!isVideo) value = container.photos.bitmap(m, full = true) }
-    val videoBytes by produceState<ByteArray?>(null, m.id) { if (isVideo) value = container.photos.plainBytes(m) }
-    var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
+    val pages = remember(m.id, album) { if (!m.viewOnce && album.any { it.id == m.id }) album else listOf(m) }
+    val pager = rememberPagerState(initialPage = pages.indexOfFirst { it.id == m.id }.coerceAtLeast(0)) { pages.size }
+    var zoomed by remember { mutableStateOf(false) }
+    val shown = pages.getOrNull(pager.currentPage) ?: m
 
     if (m.viewOnce && !m.outgoing) {
         DisposableEffect(m.id) {
@@ -361,27 +668,14 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        val bmp = bitmap
-        val vid = videoBytes
-        if (isVideo && vid != null) {
-            VideoPlayer(m.id, vid, Modifier.fillMaxSize())
-        } else if (bmp != null) {
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Photo",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(m.id) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 6f)
-                            offset = if (scale == 1f) Offset.Zero else offset + pan
-                        }
-                    }
-                    .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
-            )
-        } else {
-            CircularProgressIndicator(Modifier.align(Alignment.Center))
+        HorizontalPager(
+            state = pager,
+            userScrollEnabled = !zoomed,
+            key = { pages[it].id },
+            modifier = Modifier.fillMaxSize(),
+        ) { i ->
+            val here = i == pager.currentPage
+            MediaPage(pages[i], playing = here, onZoomed = { if (here) zoomed = it })
         }
 
         Row(
@@ -394,18 +688,20 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
         ) {
             IconButton(onClick = onClose) { Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White) }
             Column(Modifier.weight(1f)) {
-                Text(if (m.outgoing) "You" else peerName, color = Color.White, style = MaterialTheme.typography.titleMedium)
-                if (m.viewOnce) {
+                Text(if (shown.outgoing) "You" else peerName, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                if (shown.viewOnce) {
                     Text("View once: gone when you close it", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
+                } else if (pages.size > 1) {
+                    Text("${pager.currentPage + 1} of ${pages.size}", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
                 }
             }
-            if (!m.viewOnce) {
+            if (!shown.viewOnce) {
                 TextButton(onClick = {
                     scope.launch {
-                        val ok = container.photos.saveToPhone(m)
+                        val ok = container.photos.saveToPhone(shown)
                         Toast.makeText(
                             context,
-                            if (ok) savedMessage(m) else "Couldn't save",
+                            if (ok) savedMessage(shown) else "Couldn't save",
                             Toast.LENGTH_SHORT,
                         ).show()
                     }
@@ -413,9 +709,9 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
             }
         }
 
-        if (m.body.isNotBlank()) {
+        if (shown.body.isNotBlank()) {
             Text(
-                m.body,
+                shown.body,
                 color = Color.White,
                 style = MaterialTheme.typography.bodyLarge,
                 modifier = Modifier
@@ -425,6 +721,58 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit) {
                     .navigationBarsPadding()
                     .padding(16.dp),
             )
+        }
+    }
+}
+
+/**
+ * One photo or video in the viewer. Pinch to zoom; while it's zoomed in, one finger moves it around
+ * instead of swiping to the next one.
+ */
+@Composable
+private fun MediaPage(m: MessageEntity, playing: Boolean, onZoomed: (Boolean) -> Unit) {
+    val container = LocalContext.current.appContainer
+    val isVideo = m.kind == MessageEntity.KIND_VIDEO
+    val bitmap by produceState<Bitmap?>(null, m.id) { if (!isVideo) value = container.photos.bitmap(m, full = true) }
+    val videoBytes by produceState<ByteArray?>(null, m.id) { if (isVideo) value = container.photos.plainBytes(m) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    LaunchedEffect(playing) {
+        // Swiping away resets the zoom.
+        if (!playing) { scale = 1f; offset = Offset.Zero }
+    }
+    Box(Modifier.fillMaxSize()) {
+        val bmp = bitmap
+        val vid = videoBytes
+        if (isVideo && vid != null) {
+            VideoPlayer(m.id, vid, Modifier.fillMaxSize(), play = playing)
+        } else if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "Photo",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(m.id) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                // One finger at normal size is left alone, so the pager can swipe.
+                                if (event.changes.size > 1 || scale > 1f) {
+                                    scale = (scale * event.calculateZoom()).coerceIn(1f, 6f)
+                                    offset = if (scale == 1f) Offset.Zero else offset + event.calculatePan()
+                                    event.changes.forEach { it.consume() }
+                                    onZoomed(scale > 1f)
+                                }
+                            } while (event.changes.any { it.pressed })
+                            onZoomed(scale > 1f)
+                        }
+                    }
+                    .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
+            )
+        } else {
+            CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
     }
 }
@@ -629,7 +977,7 @@ fun ViewOnceRow(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () -> 
 /** Plays a decrypted video from memory with the standard controls. */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier) {
+fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier, play: Boolean = true) {
     val context = LocalContext.current
     val player = remember(id) {
         ExoPlayer.Builder(context).build().apply {
@@ -638,9 +986,10 @@ fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier) {
                 ProgressiveMediaSource.Factory(factory).createMediaSource(MediaItem.fromUri(Uri.parse("nook://video/$id")))
             )
             prepare()
-            playWhenReady = true
+            playWhenReady = play
         }
     }
+    LaunchedEffect(play) { if (!play) player.pause() }
     DisposableEffect(id) { onDispose { player.release() } }
     AndroidView(
         factory = { ctx -> PlayerView(ctx).apply { this.player = player } },

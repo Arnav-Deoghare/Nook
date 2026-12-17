@@ -183,6 +183,7 @@ object Notifications {
      */
     fun message(context: Context, peerName: String, lines: List<Pair<String, Long>>?, unread: Int) {
         val settings = context.appContainer.settings
+        if (settings.hideUntil.value > System.currentTimeMillis()) return
         val channel = messageChannelId(settings)
         publishShortcut(context, peerName)
         val icon = avatar(context, peerName)

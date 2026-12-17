@@ -318,12 +318,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                             container.profileChanged()
                         }) { Text("Save username") }
                     }
-                    Text(
-                        "Your photo and username go only to ${peer.name}, end-to-end encrypted. " +
-                            "Tapping your photo on their phone opens your Instagram.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 
@@ -344,18 +338,18 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     }
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "Safety code. It should match the one on their phone.",
+                        "Safety code",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(8.dp))
                     SafetyCode(peer.safetyCode)
                 }
-                Item(Icons.Filled.Share, "Show my pairing code", "Use it to pair again on a new phone", onClick = onShowMyCode)
-                Item(Icons.Filled.Refresh, "Pair again", "If they reinstalled Nook or got a new phone. Your messages stay.") {
+                Item(Icons.Filled.Share, "Show my pairing code", onClick = onShowMyCode)
+                Item(Icons.Filled.Refresh, "Pair again") {
                     confirmRepair = true
                 }
-                Item(Icons.Filled.Home, "Add to home screen", "A shortcut that opens this chat directly") {
+                Item(Icons.Filled.Home, "Add to home screen") {
                     if (!Notifications.pinShortcut(context, peer.name)) {
                         Toast.makeText(context, "Your home screen app doesn't allow shortcuts", Toast.LENGTH_SHORT).show()
                     }
@@ -363,7 +357,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             }
 
             Group("Privacy") {
-                Toggle(Icons.Filled.Lock, "App lock", "Ask for fingerprint, face or screen lock when opening Nook", appLock) { on ->
+                Toggle(Icons.Filled.Lock, "App lock", appLock) { on ->
                     val activity = context as? FragmentActivity
                     if (on && (activity == null || !MainActivity.canAuthenticate(activity))) {
                         Toast.makeText(context, "Set a screen lock on your phone first", Toast.LENGTH_LONG).show()
@@ -371,28 +365,27 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                         s.setAppLock(on)
                     }
                 }
-                Toggle(NookIcons.Camera, "Block screenshots", "Also hides Nook in the recent apps screen", blockScreenshots, s::setBlockScreenshots)
+                Toggle(NookIcons.Camera, "Block screenshots", blockScreenshots, s::setBlockScreenshots)
                 Item(
                     icon = NookIcons.Clock,
                     title = "Disappearing messages",
-                    subtitle = ChatRepository.disappearLabel(peer.disappearSeconds) + ". Applies to new messages on both phones.",
+                    subtitle = ChatRepository.disappearLabel(peer.disappearSeconds),
                     onClick = { autoDeletePicker = true },
                 )
             }
 
             Group("Messages") {
-                Toggle(NookIcons.DoneAll, "Read receipts", "Let them see when you've read their messages", receipts, s::setReadReceipts)
+                Toggle(NookIcons.DoneAll, "Read receipts", receipts, s::setReadReceipts)
                 Toggle(
                     Icons.Filled.Edit,
                     "Send typing indicator",
-                    "Let them see \"typing…\"",
                     typing,
                     s::setTypingIndicator,
                 )
             }
 
             Group("Notifications") {
-                Toggle(Icons.Filled.Notifications, "Show text in notifications", "Off: notifications only say \"New message\"", preview, s::setNotificationPreview)
+                Toggle(Icons.Filled.Notifications, "Show text in notifications", preview, s::setNotificationPreview)
                 Item(
                     icon = NookIcons.MusicNote,
                     title = "Sound",
@@ -426,7 +419,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 Toggle(
                     NookIcons.Moon,
                     "Quiet hours",
-                    "Messages still arrive, silently, from ${Format.clock(quietStart)} to ${Format.clock(quietEnd)}",
                     quietHours,
                     s::setQuietHours,
                 )
@@ -447,7 +439,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
 
             Group("Appearance") {
                 // The whole look is shared with them: changing any of it changes it on their phone too.
-                Toggle(NookIcons.Moon, "Dark theme", "Your look changes for both of you", dark) { s.setDark(it); container.themeChanged() }
+                Toggle(NookIcons.Moon, "Dark theme", dark) { s.setDark(it); container.themeChanged() }
                 SectionLabel(NookIcons.Palette, "Accent colour", Accents.getOrNull(accent)?.name.orEmpty())
                 AccentPicker(selected = accent, dark = dark, onPick = { s.setAccent(it); container.themeChanged() })
                 SectionLabel(NookIcons.ChatBubble, "Bubble style", if (bubbleStyle == 1) "Tailed" else "Rounded")
@@ -482,7 +474,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     Toggle(
                         Icons.Filled.Info,
                         "Show connection type",
-                        "Debug: the chat header says Direct or Relay",
                         showConnectionType,
                         s::setShowConnectionType,
                     )
@@ -491,7 +482,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     Item(
                         icon = Icons.Filled.Refresh,
                         title = "Battery optimisation",
-                        subtitle = "Restricted, so messages can arrive late. Tap to let Nook run in the background.",
+                        subtitle = "Restricted",
                         warn = true,
                         onClick = { openBatterySettings(context) },
                     )
@@ -506,12 +497,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                     )
                     AnimatedVisibility(relayOpen) {
                         Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp)) {
-                            Text(
-                                "Encrypted messages pass through this ntfy server. It can't read them. Both phones must use the same server.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Spacer(Modifier.height(8.dp))
                             OutlinedTextField(
                                 value = urlDraft,
                                 onValueChange = { urlDraft = it },
@@ -556,13 +541,12 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 Item(
                     Icons.Filled.Lock,
                     "Back up chat",
-                    if (backupRunning) "Backing up… keep Nook open"
-                    else "Everything in one encrypted file, to move to a new phone or a fresh install.",
+                    if (backupRunning) "Backing up… keep Nook open" else null,
                 ) {
                     if (!backupRunning) backupDialog = true
                 }
-                Item(Icons.Filled.Delete, "Delete all messages", "On this phone only. Stays paired.") { confirmClear = true }
-                Item(Icons.Filled.Warning, "Delete everything and unpair", "Keys, messages and settings. Can't be undone.", danger = true) {
+                Item(Icons.Filled.Delete, "Delete all messages") { confirmClear = true }
+                Item(Icons.Filled.Warning, "Delete everything and unpair", danger = true) {
                     confirmWipe = true
                 }
             }
@@ -579,11 +563,11 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                         subtitle = when (val u = update) {
                             Updater.State.Checking -> "Checking GitHub…"
                             Updater.State.UpToDate -> "You're on the latest version (${updater.currentVersion})"
-                            is Updater.State.Available -> "Tap to download and install" +
-                                if (u.sizeBytes > 0) " (${"%.1f".format(u.sizeBytes / 1_000_000.0)} MB)" else ""
+                            is Updater.State.Available ->
+                                if (u.sizeBytes > 0) "%.1f MB".format(u.sizeBytes / 1_000_000.0) else null
                             is Updater.State.Downloading -> "Downloading… ${u.percent}%"
                             is Updater.State.Failed -> u.reason
-                            else -> "Version ${updater.currentVersion}. Checked once a day."
+                            else -> "Version ${updater.currentVersion}"
                         },
                         warn = update is Updater.State.Available,
                         onClick = {
@@ -936,7 +920,7 @@ private fun IconBadge(icon: ImageVector, tint: Color) {
 }
 
 @Composable
-private fun Toggle(icon: ImageVector, title: String, subtitle: String?, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun Toggle(icon: ImageVector, title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     val haptics = LocalHapticFeedback.current
     val flip: (Boolean) -> Unit = {
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -952,12 +936,7 @@ private fun Toggle(icon: ImageVector, title: String, subtitle: String?, checked:
     ) {
         IconBadge(icon, MaterialTheme.colorScheme.primary)
         Spacer(Modifier.width(14.dp))
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            if (subtitle != null) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
+        Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = null)
     }
@@ -967,7 +946,8 @@ private fun Toggle(icon: ImageVector, title: String, subtitle: String?, checked:
 private fun Item(
     icon: ImageVector,
     title: String,
-    subtitle: String,
+    /** A current value or status (never a description); null for none. */
+    subtitle: String? = null,
     danger: Boolean = false,
     warn: Boolean = false,
     onClick: () -> Unit,
@@ -992,7 +972,9 @@ private fun Item(
                 style = MaterialTheme.typography.bodyLarge,
                 color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
             )
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         Icon(
             Icons.AutoMirrored.Filled.KeyboardArrowRight,

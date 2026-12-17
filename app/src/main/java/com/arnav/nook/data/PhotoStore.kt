@@ -521,3 +521,91 @@ class StickerStore(private val context: Context) {
         private val EXT_MIME = MIME_EXT.entries.associate { (k, v) -> v to k }
     }
 }
+
+/**
+ * Sticker and GIF search on KLIPY (api.klipy.com). Only the sender's phone talks to KLIPY: it
+ * downloads what was picked and sends it encrypted like any sticker, so the other phone never
+ * contacts KLIPY. Nothing is asked for until the person searches (no trending calls), which keeps
+ * a test key inside its 100 requests an hour.
+ */
+object Klipy {
+    /** One search result. [full] and [small] are the picture to send, [preview] the grid's thumbnail. */
+    class Found(val id: String, val preview: String, val full: String, val small: String, val mime: String)
+
+    val enabled: Boolean get() = com.arnav.nook.BuildConfig.KLIPY_KEY.isNotBlank()
+
+    private val client by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+    private val previews = object : LruCache<String, Bitmap>(6 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+    }
+
+    /** One API request. Throws if KLIPY can't be reached or says no (bad key, quota used up). */
+    suspend fun search(query: String, gifs: Boolean): List<Found> = withContext(Dispatchers.IO) {
+        val url = okhttp3.HttpUrl.Builder()
+            .scheme("https").host("api.klipy.com")
+            .addPathSegments("api/v1")
+            .addPathSegment(com.arnav.nook.BuildConfig.KLIPY_KEY)
+            .addPathSegment(if (gifs) "gifs" else "stickers")
+            .addPathSegment("search")
+            .addQueryParameter("q", query)
+            .addQueryParameter("per_page", "24")
+            .build()
+        client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
+            if (!r.isSuccessful) throw java.io.IOException("KLIPY answered ${r.code}")
+            parse(r.body?.string() ?: "", gifs)
+        }
+    }
+
+    /** GIFs are sent as GIFs; stickers as WebP, which keeps their see-through edges and animation. */
+    fun parse(json: String, gifs: Boolean): List<Found> {
+        val items = org.json.JSONObject(json).optJSONObject("data")?.optJSONArray("data") ?: return emptyList()
+        val ext = if (gifs) "gif" else "webp"
+        return (0 until items.length()).mapNotNull { i ->
+            val o = items.optJSONObject(i) ?: return@mapNotNull null
+            if (o.optString("type") == "ad") return@mapNotNull null
+            val file = o.optJSONObject("file") ?: return@mapNotNull null
+            fun url(size: String, format: String) =
+                file.optJSONObject(size)?.optJSONObject(format)?.optString("url")?.takeIf { it.startsWith("https://") }
+            val full = url("md", ext) ?: url("sm", ext) ?: return@mapNotNull null
+            Found(
+                id = o.optString("slug").ifBlank { full },
+                preview = url("xs", "webp") ?: url("sm", "webp") ?: url("xs", ext) ?: full,
+                full = full,
+                small = url("sm", ext) ?: full,
+                mime = "image/$ext",
+            )
+        }
+    }
+
+    /** The grid's still thumbnail (first frame), kept in memory only. */
+    suspend fun preview(f: Found): Bitmap? {
+        previews.get(f.preview)?.let { return it }
+        val bytes = fetch(f.preview, 2L * 1024 * 1024) ?: return null
+        val bmp = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) } ?: return null
+        previews.put(f.preview, bmp)
+        return bmp
+    }
+
+    /** Downloads the picture to send into [out]; falls back to the smaller size if the bigger one is too large. */
+    suspend fun download(f: Found, out: File, maxBytes: Long): Boolean {
+        val bytes = fetch(f.full, maxBytes) ?: fetch(f.small, maxBytes) ?: return false
+        withContext(Dispatchers.IO) { out.writeBytes(bytes) }
+        return true
+    }
+
+    private suspend fun fetch(url: String, maxBytes: Long): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
+                val body = r.body
+                if (!r.isSuccessful || body == null || body.contentLength() > maxBytes) return@runCatching null
+                body.bytes().takeIf { it.size <= maxBytes }
+            }
+        }.getOrNull()
+    }
+}

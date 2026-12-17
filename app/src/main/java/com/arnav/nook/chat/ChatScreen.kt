@@ -76,8 +76,10 @@ import com.arnav.nook.Connection
 import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.ChatRepository
+import com.arnav.nook.data.Klipy
 import com.arnav.nook.data.PhotoStore
 import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.kind
 import com.arnav.nook.data.db.PeerEntity
 import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.preview
@@ -157,6 +159,17 @@ fun ChatScreen(
     val typingUntil by container.peerTypingUntil.collectAsState()
     val bubbleStyle by container.settings.bubbleStyle.collectAsState()
     val wallpaper by container.settings.wallpaper.collectAsState()
+    // The header's lock: message notifications hidden completely for an hour.
+    val muteUntil by container.settings.hideUntil.collectAsState()
+    var muteTick by remember { mutableStateOf(System.currentTimeMillis()) }
+    val muted = muteUntil > muteTick
+    LaunchedEffect(muteUntil) {
+        muteTick = System.currentTimeMillis()
+        if (muteUntil in (muteTick + 1) until Long.MAX_VALUE) {
+            delay(muteUntil - muteTick)
+            muteTick = System.currentTimeMillis()
+        }
+    }
     val wallpaperPhoto by container.wallpaperPhoto.collectAsState()
     val wallpaperImage = remember(wallpaperPhoto) { wallpaperPhoto?.asImageBitmap() }
     val dark by container.settings.dark.collectAsState()
@@ -565,6 +578,18 @@ fun ChatScreen(
                         onStarred = onStarred,
                         onOpenShared = { sharedOpen = true },
                         onSettings = onOpenSettings,
+                        muted = muted,
+                        onToggleMute = {
+                            if (muted) {
+                                container.settings.setHideUntil(0L)
+                                Toast.makeText(context, "Notifications on", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val until = System.currentTimeMillis() + 60 * 60 * 1000L
+                                container.settings.setHideUntil(until)
+                                com.arnav.nook.transport.Notifications.cancelMessages(context)
+                                Toast.makeText(context, "No notifications until ${Format.time(until)}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
                     )
                 }
             }
@@ -846,6 +871,17 @@ fun ChatScreen(
                         }
                     }
                 },
+                onSendFound = { found ->
+                    scope.launch {
+                        // Downloaded here, then sent encrypted like any sticker; it's saved to "Your stickers" once sent.
+                        val file = container.photos.workFile("klipy-" + System.nanoTime() + "." + found.mime.substringAfter('/'))
+                        if (Klipy.download(found, file, ChatRepository.maxMediaBytes().toLong())) {
+                            sendKeyboardImages(listOf(KeyboardImage(Uri.fromFile(file), found.mime)), Unit)
+                        } else {
+                            Toast.makeText(context, "Couldn't get that from KLIPY", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
                 voice = voiceUi,
             )
         }
@@ -894,7 +930,13 @@ fun ChatScreen(
 
         val viewing = viewingId?.let { byId[it] }
         if (viewing != null) {
-            PhotoViewer(m = viewing, peerName = peer.name, onClose = { viewingId = null })
+            val album = remember(messages) {
+                messages.filter {
+                    !it.deleted && !it.viewOnce && it.mediaFile != null && !it.isKeyboardImage &&
+                        (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
+                }
+            }
+            PhotoViewer(m = viewing, peerName = peer.name, onClose = { viewingId = null }, album = album)
         } else if (viewingId != null) {
             LaunchedEffect(viewingId) { viewingId = null }
         }

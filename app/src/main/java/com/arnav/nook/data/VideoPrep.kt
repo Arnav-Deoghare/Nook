@@ -53,13 +53,13 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
     } ?: 0L
 
     @OptIn(UnstableApi::class)
-    suspend fun prepare(uri: Uri, onProgress: (Int) -> Unit): Prepared {
+    suspend fun prepare(uri: Uri, muted: Boolean = false, onProgress: (Int) -> Unit): Prepared {
         val original = durationOf(uri)
         val trimmed = original > MAX_MS
         val out = photos.workFile("video.mp4")
         out.delete()
         try {
-            withContext(Dispatchers.Main) { transform(uri, out.absolutePath, onProgress) }
+            withContext(Dispatchers.Main) { transform(uri, out.absolutePath, muted, onProgress) }
             val bytes = withContext(Dispatchers.IO) { out.readBytes() }
             if (bytes.size > ChatRepository.maxMediaBytes()) throw TooLargeException()
             val info = retrieve(Uri.fromFile(out)) { r ->
@@ -88,7 +88,7 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
     private class Info(val width: Int, val height: Int, val durationMs: Long, val frame: Bitmap?)
 
     @OptIn(UnstableApi::class)
-    private suspend fun transform(uri: Uri, outPath: String, onProgress: (Int) -> Unit) =
+    private suspend fun transform(uri: Uri, outPath: String, muted: Boolean, onProgress: (Int) -> Unit) =
         suspendCancellableCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             val encoders = DefaultEncoderFactory.Builder(context)
@@ -117,6 +117,7 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
                 .build()
             val edited = EditedMediaItem.Builder(item)
                 .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
+                .setRemoveAudio(muted)
                 .build()
             val holder = ProgressHolder()
             poll = Runnable {

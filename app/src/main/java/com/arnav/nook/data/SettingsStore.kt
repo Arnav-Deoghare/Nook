@@ -32,6 +32,7 @@ class SettingsStore(context: Context) {
     private val _tone = str(TONE, "")
     private val _toneVersion = int(TONE_VERSION, 0)
     private val _muteUntil = long(MUTE_UNTIL, 0L)
+    private val _hideUntil = long(HIDE_UNTIL, 0L)
     private val _quietHours = bool(QUIET_HOURS, false)
     private val _quietStart = int(QUIET_START, 22 * 60)
     private val _quietEnd = int(QUIET_END, 7 * 60)
@@ -71,6 +72,9 @@ class SettingsStore(context: Context) {
     val toneVersion: StateFlow<Int> = _toneVersion
     /** Notifications are silent until this time (epoch millis). [MUTE_ALWAYS] means until turned off. */
     val muteUntil: StateFlow<Long> = _muteUntil
+
+    /** Message notifications aren't shown at all until this time (the chat header's lock). */
+    val hideUntil: StateFlow<Long> = _hideUntil
     val quietHours: StateFlow<Boolean> = _quietHours
     /** Minutes after midnight. */
     val quietStart: StateFlow<Int> = _quietStart
@@ -105,6 +109,7 @@ class SettingsStore(context: Context) {
     fun setWallpaper(v: Int) { _wallpaper.value = v; prefs.edit().putInt(WALLPAPER, v).apply() }
     fun setBubbleStyle(v: Int) { _bubbleStyle.value = v; prefs.edit().putInt(BUBBLE_STYLE, v).apply() }
     fun setMuteUntil(v: Long) { _muteUntil.value = v; prefs.edit().putLong(MUTE_UNTIL, v).apply() }
+    fun setHideUntil(v: Long) { _hideUntil.value = v; prefs.edit().putLong(HIDE_UNTIL, v).apply() }
     fun setQuietHours(v: Boolean) { _quietHours.value = v; prefs.edit().putBoolean(QUIET_HOURS, v).apply() }
     fun setQuietStart(v: Int) { _quietStart.value = v; prefs.edit().putInt(QUIET_START, v).apply() }
     fun setQuietEnd(v: Int) { _quietEnd.value = v; prefs.edit().putInt(QUIET_END, v).apply() }
@@ -214,6 +219,7 @@ class SettingsStore(context: Context) {
         private const val TONE = "tone"
         private const val TONE_VERSION = "tone_version"
         private const val MUTE_UNTIL = "mute_until"
+        private const val HIDE_UNTIL = "hide_until"
         private const val QUIET_HOURS = "quiet_hours"
         private const val QUIET_START = "quiet_start"
         private const val QUIET_END = "quiet_end"

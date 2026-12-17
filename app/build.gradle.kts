@@ -14,6 +14,13 @@ val releaseSigning = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// KLIPY sticker and GIF search key, from local.properties (gitignored): NOOK_KLIPY_KEY=...
+// Without it the panel's Search tab says so and makes no calls.
+val klipyKey = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}.getProperty("NOOK_KLIPY_KEY", "").trim()
+
 android {
     namespace = "com.arnav.nook"
     compileSdk = 35
@@ -34,6 +41,7 @@ android {
         // GitHub repository whose Releases Nook checks for updates, as "owner/repo" (must be public).
         // Leave empty to turn update checks off. Releases are built and published by GitHub Actions.
         buildConfigField("String", "UPDATE_REPO", "\"Arnav-Deoghare/Nook\"")
+        buildConfigField("String", "KLIPY_KEY", "\"$klipyKey\"")
     }
 
     signingConfigs {

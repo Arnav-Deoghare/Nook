@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.ColumnScope
+import com.arnav.nook.ui.theme.LocalBubbleColors
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
@@ -90,6 +92,9 @@ fun ChatTopBar(
     onSettings: () -> Unit,
     /** Tapping their name opens the chat's photos, files and links. */
     onOpenShared: () -> Unit = {},
+    /** Notifications hidden right now; the lock button hides them for an hour or brings them back. */
+    muted: Boolean = false,
+    onToggleMute: () -> Unit = {},
 ) {
     var menu by remember { mutableStateOf(false) }
     // Flat header on the page colour with a thin line under it.
@@ -142,10 +147,17 @@ fun ChatTopBar(
                     }
                 }
             }
+            IconButton(onClick = onToggleMute) {
+                Icon(
+                    Icons.Filled.Lock,
+                    contentDescription = if (muted) "Notifications hidden. Tap to turn them back on" else "Hide notifications for 1 hour",
+                    tint = if (muted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
             IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "Search") }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                NookMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(
                         text = { Text("Starred messages") },
                         leadingIcon = { Icon(Icons.Filled.Star, null) },
@@ -161,6 +173,26 @@ fun ChatTopBar(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
       }
+    }
+}
+
+/**
+ * A drop-down menu in the chat's look: rounded like the bubbles, on the other person's bubble
+ * colour, with icons in the chat's accent.
+ */
+@Composable
+fun NookMenu(expanded: Boolean, onDismissRequest: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val colors = LocalBubbleColors.current
+    val scheme = MaterialTheme.colorScheme
+    MaterialTheme(colorScheme = scheme.copy(onSurface = colors.onTheirs, onSurfaceVariant = scheme.primary)) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismissRequest,
+            shape = RoundedCornerShape(18.dp),
+            containerColor = colors.theirs,
+            shadowElevation = 6.dp,
+            content = content,
+        )
     }
 }
 
@@ -231,7 +263,7 @@ fun SelectionBar(a: SelectionActions) {
             IconButton(onClick = a.onDelete) { Icon(Icons.Filled.Delete, contentDescription = "Delete") }
             Box {
                 IconButton(onClick = { more = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
-                DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                NookMenu(expanded = more, onDismissRequest = { more = false }) {
                     if (a.canEdit) {
                         DropdownMenuItem(text = { Text("Edit") }, leadingIcon = { Icon(Icons.Filled.Edit, null) }, onClick = { more = false; a.onEdit() })
                     }
