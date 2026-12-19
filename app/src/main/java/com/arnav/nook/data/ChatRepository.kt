@@ -92,6 +92,10 @@ class PeerTheme(
 class ChatRepository(private val db: NookDatabase, private val photos: PhotoStore) {
 
     private val lock = Mutex()
+    /** Held while media files are written, adopted or cleared, so a shared file is never lost. */
+    private val mediaLock = Mutex()
+    /** Set when a shared media file may have lost its last message; cleared by [sweepSharedMedia]. */
+    @Volatile private var sharedMediaDirty = true
     private val messages = db.messageDao()
     private val peers = db.peerDao()
 
@@ -319,7 +323,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     messages.delete(id)
                     return@withTransaction
                 }
-                photos.delete(m.mediaFile)
+                dropFile(m.mediaFile)
                 messages.update(m.tombstone())
                 enqueue(JSONObject().put("t", "d").put("id", id))
                 Unit
@@ -504,7 +508,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             "d" -> {
                 val m = messages.get(targetId)
                 if (m != null && !m.outgoing) {
-                    photos.delete(m.mediaFile)
+                    dropFile(m.mediaFile)
                     messages.update(m.tombstone())
                 }
             }
@@ -641,8 +645,10 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     suspend fun unreadMessages(): List<MessageEntity> = messages.unreadMessages()
 
     suspend fun deleteMessage(id: String) {
-        photos.delete(messages.get(id)?.mediaFile)
+        val file = messages.get(id)?.mediaFile
         messages.delete(id)
+        dropFile(file)
+        sweepSharedMedia()
     }
 
     suspend fun deleteAllMessages() {
@@ -651,8 +657,72 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     }
 
     suspend fun deleteExpired(now: Long = System.currentTimeMillis()): Int {
-        for (f in messages.expiredMediaFiles(now)) photos.delete(f)
-        return messages.deleteExpired(now)
+        val files = messages.expiredMediaFiles(now)
+        val n = messages.deleteExpired(now)
+        for (f in files) dropFile(f)
+        sweepSharedMedia()
+        return n
+    }
+
+    /**
+     * Deletes a media file a message no longer needs. A shared file (identical photos sent more than
+     * once) may still be used by another message, so it's left for [sweepSharedMedia] instead.
+     */
+    private fun dropFile(name: String?) {
+        if (name == null) return
+        if (name.startsWith(PhotoStore.SHARED_PREFIX)) sharedMediaDirty = true else photos.delete(name)
+    }
+
+    /** Deletes shared media files that no message uses any more. Cheap when nothing changed. */
+    suspend fun sweepSharedMedia() {
+        if (!sharedMediaDirty) return
+        mediaLock.withLock {
+            sharedMediaDirty = false
+            val used = messages.allMediaFiles().toHashSet()
+            for (name in photos.sharedFiles()) if (name !in used) photos.delete(name)
+        }
+    }
+
+    /**
+     * Stores sealed media under its shared name, or points at the copy already here when this exact
+     * photo or video was sent or received before. Returns the file name and the key that opens it.
+     * Call with [mediaLock] held, and insert the message before letting go of it.
+     */
+    private suspend fun storeShared(plain: ByteArray, key: ByteArray, sealed: ByteArray): Pair<String, ByteArray> {
+        val name = photos.sharedName(plain)
+        if (photos.exists(name)) {
+            val owner = messages.firstUsingFile(name)
+            val ownerKey = owner?.mediaKey
+            if (ownerKey != null && photos.readSealed(name)?.let { MediaCrypto.open(ownerKey, it) } != null) {
+                return name to ownerKey
+            }
+        }
+        photos.write(name, sealed)
+        return name to key
+    }
+
+    /**
+     * Moves photos and videos saved before files were shared into shared files, so copies of the
+     * same picture end up as one file. Runs once at start; anything already moved is skipped.
+     */
+    suspend fun shareOldMedia() {
+        for (m in messages.unsharedMedia()) {
+            lock.withLock {
+                mediaLock.withLock {
+                    val old = m.mediaFile ?: return@withLock
+                    val key = m.mediaKey ?: return@withLock
+                    val sealed = photos.readSealed(old) ?: return@withLock
+                    val plain = MediaCrypto.open(key, sealed) ?: return@withLock
+                    val (name, useKey) = storeShared(plain, key, sealed)
+                    if (messages.moveMediaFile(m.id, old, name, useKey) == 1) {
+                        photos.delete(old)
+                    } else {
+                        sharedMediaDirty = true
+                    }
+                }
+            }
+        }
+        sweepSharedMedia()
     }
 
     // ---------------------------------------------------------------- photos
@@ -689,10 +759,16 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         if (media.plain.size > maxMediaBytes()) return false
         val canViewOnce = media.kind == MessageEntity.KIND_PHOTO || media.kind == MessageEntity.KIND_VIDEO
         val once = viewOnce && canViewOnce
-        val key = MediaCrypto.newKey()
-        val sealed = MediaCrypto.seal(key, media.plain)
-        val file = photos.newFileName()
-        photos.write(file, sealed)
+        val newKey = MediaCrypto.newKey()
+        val newSealed = MediaCrypto.seal(newKey, media.plain)
+        mediaLock.withLock {
+        // View-once media always gets a file of its own: it's destroyed as soon as it's seen.
+        val (file, key) = if (once) {
+            photos.newFileName().also { photos.write(it, newSealed) } to newKey
+        } else {
+            storeShared(media.plain, newKey, newSealed)
+        }
+        val sealed = if (key === newKey) newSealed else photos.readSealed(file) ?: return false
         val now = System.currentTimeMillis()
         val disappear = peers.get()?.disappearSeconds ?: 0
         messages.insert(
@@ -722,6 +798,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 waveform = media.waveform,
             )
         )
+        }
         return true
     }
 
@@ -794,13 +871,24 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         val m = messages.get(id) ?: return
         if (m.mediaState != MessageEntity.MEDIA_DOWNLOADING) return
         val key = m.mediaKey
-        if (key == null || MediaCrypto.digest(sealed) != m.mediaHash || MediaCrypto.open(key, sealed) == null) {
+        val plain = key?.let { MediaCrypto.open(it, sealed) }
+        if (key == null || MediaCrypto.digest(sealed) != m.mediaHash || plain == null) {
             messages.update(m.copy(mediaState = MessageEntity.MEDIA_GONE, mediaUrl = null, mediaKey = null))
             return
         }
-        val file = photos.newFileName()
-        photos.write(file, sealed)
-        messages.update(m.copy(mediaState = MessageEntity.MEDIA_READY, mediaFile = file, mediaUrl = null))
+        mediaLock.withLock {
+            val (file, useKey) = if (m.viewOnce) {
+                photos.newFileName().also { photos.write(it, sealed) } to key
+            } else {
+                storeShared(plain, key, sealed)
+            }
+            val now = messages.get(id)
+            if (now == null || now.mediaState != MessageEntity.MEDIA_DOWNLOADING) {
+                dropFile(file)
+                return
+            }
+            messages.update(now.copy(mediaState = MessageEntity.MEDIA_READY, mediaFile = file, mediaKey = useKey, mediaUrl = null))
+        }
     }
 
     suspend fun markGone(id: String) {

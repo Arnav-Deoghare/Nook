@@ -936,7 +936,17 @@ fun ChatScreen(
                         (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
                 }
             }
-            PhotoViewer(m = viewing, peerName = peer.name, onClose = { viewingId = null }, album = album)
+            PhotoViewer(
+                m = viewing,
+                peerName = peer.name,
+                onClose = { viewingId = null },
+                album = album,
+                onReply = { target, text ->
+                    val ok = chat.send(text, target.id)
+                    if (ok) container.kickOutbox()
+                    ok
+                },
+            )
         } else if (viewingId != null) {
             LaunchedEffect(viewingId) { viewingId = null }
         }
@@ -1021,7 +1031,7 @@ fun ChatScreen(
  * link (tidied, poster's username and the post's own caption added) as the caption. False if
  * there's no link or no preview, so the caller sends it as plain text.
  */
-private suspend fun sendReelWithPreview(context: Context, text: String, replyTo: String?): Boolean {
+internal suspend fun sendReelWithPreview(context: Context, text: String, replyTo: String?): Boolean {
     val link = InstagramLink.find(text) ?: return false
     val container = context.appContainer
     val preview = kotlinx.coroutines.withTimeoutOrNull(8_000) { InstagramLink.fetchPreview(link) } ?: return false

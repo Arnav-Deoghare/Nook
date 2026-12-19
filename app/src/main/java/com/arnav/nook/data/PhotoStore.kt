@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.Drawable
+import android.media.MediaDataSource
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.LruCache
@@ -286,6 +288,80 @@ class PhotoStore(private val context: Context) {
         return bmp
     }
 
+    /**
+     * A sharp square-ish picture for the Media and files grid: about [GRID_EDGE] px, so a screenful
+     * of them stays light. Videos get their first frame.
+     */
+    suspend fun gridBitmap(m: MessageEntity): Bitmap? {
+        val cacheKey = m.id + ":g"
+        cache.get(cacheKey)?.let { return it }
+        if (m.viewOnce) return null
+        val bytes = jpeg(m) ?: return null
+        val bmp = withContext(Dispatchers.Default) {
+            if (m.kind == MessageEntity.KIND_VIDEO) videoFrame(bytes) else gridDecode(bytes)
+        } ?: return null
+        cache.put(cacheKey, bmp)
+        return bmp
+    }
+
+    private fun gridDecode(jpeg: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        var sample = 1
+        while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= GRID_EDGE) sample *= 2
+        return BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    private fun videoFrame(video: ByteArray): Bitmap? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(object : MediaDataSource() {
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (position >= video.size) return -1
+                    val n = minOf(size.toLong(), video.size - position).toInt()
+                    System.arraycopy(video, position.toInt(), buffer, offset, n)
+                    return n
+                }
+                override fun getSize(): Long = video.size.toLong()
+                override fun close() {}
+            })
+            val frame = r.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return null
+            val scale = GRID_EDGE.toFloat() / minOf(frame.width, frame.height)
+            if (scale >= 1f) {
+                frame
+            } else {
+                Bitmap.createScaledBitmap(
+                    frame,
+                    (frame.width * scale).roundToInt().coerceAtLeast(1),
+                    (frame.height * scale).roundToInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== frame) frame.recycle() }
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            try { r.release() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * The file name for media with this content. Identical photos and videos get the same name, so
+     * they share one file on this phone instead of being stored again. The name comes from a keyed
+     * hash (secret to this phone), so it says nothing about the picture to anyone reading the folder.
+     */
+    fun sharedName(plain: ByteArray): String =
+        SHARED_PREFIX + Primitives.hex(Primitives.hmac(sharedKey, plain)).take(40) + ".bin"
+
+    fun exists(name: String): Boolean = File(dir, name).exists()
+
+    /** Every shared media file here, for clearing out ones no message uses any more. */
+    fun sharedFiles(): List<String> =
+        dir.listFiles()?.map { it.name }?.filter { it.startsWith(SHARED_PREFIX) && it.endsWith(".bin") } ?: emptyList()
+
+    private val sharedKey: ByteArray by lazy {
+        Primitives.sha256("nook/v1/shared-media".toByteArray() + KeyVault.databasePassphrase(context))
+    }
+
     fun thumbBitmap(bytes: ByteArray?): Bitmap? =
         bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
 
@@ -384,6 +460,8 @@ class PhotoStore(private val context: Context) {
     companion object {
         private const val MAX_EDGE = 1600
         private const val THUMB_EDGE = 24
+        private const val GRID_EDGE = 360
+        const val SHARED_PREFIX = "c-"
         private const val WALLPAPER_EDGE = 1440
         private const val PROFILE_EDGE = 512
 

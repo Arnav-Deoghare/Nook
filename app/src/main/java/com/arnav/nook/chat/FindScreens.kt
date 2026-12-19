@@ -21,6 +21,8 @@ import androidx.compose.material3.TabRow
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
@@ -53,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -326,7 +329,15 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
 @Composable
 private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
     val container = LocalContext.current.appContainer
+    // The tiny blurred preview shows only until the real picture is decoded.
     val thumb = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb)?.asImageBitmap() }
+    val sharp by produceState<ImageBitmap?>(null, m.id, m.mediaState, m.mediaFile) {
+        value = if (m.mediaState == MessageEntity.MEDIA_READY && m.mediaFile != null) {
+            container.photos.gridBitmap(m)?.asImageBitmap()
+        } else {
+            null
+        }
+    }
     Box(
         Modifier
             .aspectRatio(1f)
@@ -338,8 +349,15 @@ private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
             },
         contentAlignment = Alignment.Center,
     ) {
-        if (thumb != null) {
-            Image(thumb, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        val shown = sharp ?: thumb
+        if (shown != null) {
+            Image(
+                shown,
+                null,
+                contentScale = ContentScale.Crop,
+                filterQuality = if (sharp != null) FilterQuality.Medium else FilterQuality.Low,
+                modifier = Modifier.fillMaxSize(),
+            )
         } else {
             Icon(NookIcons.Gallery, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }

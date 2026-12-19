@@ -114,6 +114,20 @@ interface MessageDao {
     @Query("SELECT mediaFile FROM messages WHERE mediaFile IS NOT NULL")
     suspend fun allMediaFiles(): List<String>
 
+    /** A message whose media lives in [name], to borrow its key (identical photos share one file). */
+    @Query("SELECT * FROM messages WHERE mediaFile = :name AND mediaKey IS NOT NULL LIMIT 1")
+    suspend fun firstUsingFile(name: String): MessageEntity?
+
+    /** Downloaded or sent photos and videos still in a file of their own (from before files were shared). */
+    @Query(
+        "SELECT * FROM messages WHERE mediaFile IS NOT NULL AND mediaKey IS NOT NULL AND viewOnce = 0 AND deleted = 0 " +
+            "AND mediaState = ${MessageEntity.MEDIA_READY} AND mediaFile NOT LIKE 'c-%'",
+    )
+    suspend fun unsharedMedia(): List<MessageEntity>
+
+    @Query("UPDATE messages SET mediaFile = :file, mediaKey = :key WHERE id = :id AND mediaFile = :oldFile")
+    suspend fun moveMediaFile(id: String, oldFile: String, file: String, key: ByteArray): Int
+
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun delete(id: String)
 

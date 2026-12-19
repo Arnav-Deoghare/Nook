@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.app.Activity
 import android.widget.Toast
 import com.arnav.nook.chat.InstagramLink
+import com.arnav.nook.chat.sendReelWithPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -156,8 +157,9 @@ open class MainActivity : FragmentActivity() {
 
 /**
  * "Share to Nook" for links and text. An Instagram reel or post is sent straight away with a "Sent"
- * toast, and this closes without showing anything, so you stay in Instagram. Anything else opens the
- * chat with it ready to send, as before.
+ * toast, and this closes without showing anything, so you stay in Instagram. The reel goes with its
+ * preview picture when Instagram gives one (that can take a few seconds), else as a plain link.
+ * Anything else opens the chat with it ready to send, as before.
  */
 class QuickShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -174,7 +176,7 @@ class QuickShareActivity : Activity() {
         container.appScope.launch {
             container.ready.first { it }
             val peer = container.chat.currentPeer()
-            val sent = peer != null && container.chat.send(text)
+            val sent = peer != null && (sendReelWithPreview(app, text, null) || container.chat.send(text))
             if (sent) container.kickOutbox()
             withContext(Dispatchers.Main) {
                 Toast.makeText(

@@ -93,6 +93,11 @@ import androidx.compose.ui.unit.dp
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.PhotoStore
 import com.arnav.nook.ui.NookIcons
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.media3.common.Player
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -375,16 +380,12 @@ fun PhotoComposeScreen(
 }
 
 /**
- * For full-screen layers drawn over the chat: takes every touch that no button here used, so a tap
- * on an empty or disabled spot can't fall through to the chat's header (its ⋮ menu) underneath.
+ * For full-screen layers drawn over the chat: being a touch target is enough to stop a tap on an
+ * empty or disabled spot falling through to the chat's header (its ⋮ menu) underneath. It must not
+ * consume anything, or buttons and drags inside the layer see their touch as taken and cancel.
  */
 internal fun Modifier.blockTouchesBelow(): Modifier = pointerInput(Unit) {
-    awaitEachGesture {
-        do {
-            val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Final)
-            event.changes.forEach { it.consume() }
-        } while (event.changes.any { it.pressed })
-    }
+    awaitPointerEventScope { while (true) awaitPointerEvent() }
 }
 
 /** Where a picture of [w] x [h] lands when fitted (letterboxed) into [box]. */
@@ -653,14 +654,27 @@ fun isEnter(old: String, new: String): Boolean =
 /**
  * Full-screen photos and videos with pinch-to-zoom; swipe sideways through the rest of [album]
  * (the chat's photos and videos, oldest first). A view-once photo is shown on its own, is destroyed
- * when this closes, and screenshots are blocked while it's open.
+ * when this closes, and screenshots are blocked while it's open. With [onReply], a message bar along
+ * the bottom answers the photo or video on screen, quoting it like a swipe-to-reply.
  */
 @Composable
-fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit, album: List<MessageEntity> = emptyList()) {
+fun PhotoViewer(
+    m: MessageEntity,
+    peerName: String,
+    onClose: () -> Unit,
+    album: List<MessageEntity> = emptyList(),
+    onReply: (suspend (MessageEntity, String) -> Boolean)? = null,
+) {
     val context = LocalContext.current
     val container = context.appContainer
     val scope = rememberCoroutineScope()
-    val pages = remember(m.id, album) { if (!m.viewOnce && album.any { it.id == m.id }) album else listOf(m) }
+    // The album is fixed when the viewer opens (by id), so the chat refreshing underneath never
+    // rebuilds the pages mid-swipe; only a deleted or expired item drops out.
+    val albumIds = remember(m.id) { if (!m.viewOnce && album.any { it.id == m.id }) album.map { it.id } else listOf(m.id) }
+    val pages = remember(albumIds, album, m) {
+        val byId = album.associateBy { it.id }
+        albumIds.mapNotNull { if (it == m.id) m else byId[it] }
+    }
     val pager = rememberPagerState(initialPage = pages.indexOfFirst { it.id == m.id }.coerceAtLeast(0)) { pages.size }
     var zoomed by remember { mutableStateOf(false) }
     val shown = pages.getOrNull(pager.currentPage) ?: m
@@ -726,18 +740,84 @@ fun PhotoViewer(m: MessageEntity, peerName: String, onClose: () -> Unit, album: 
             }
         }
 
-        if (shown.body.isNotBlank()) {
-            Text(
-                shown.body,
-                color = Color.White,
-                style = MaterialTheme.typography.bodyLarge,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.5f))
-                    .navigationBarsPadding()
-                    .padding(16.dp),
-            )
+        Column(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .navigationBarsPadding()
+                .imePadding(),
+        ) {
+            if (shown.body.isNotBlank()) {
+                Text(
+                    shown.body,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                )
+            }
+            if (onReply != null && !shown.viewOnce) {
+                ViewerReplyBar(peerName = peerName, onSend = { text -> onReply(shown, text) })
+            }
+        }
+    }
+}
+
+/** "Reply to …" along the bottom of the viewer. Clears itself once the reply is on its way. */
+@Composable
+private fun ViewerReplyBar(peerName: String, onSend: suspend (String) -> Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var text by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    val canSend = text.isNotBlank() && !sending
+    val send = send@{
+        if (!canSend) return@send
+        val reply = text.trim()
+        sending = true
+        scope.launch {
+            if (onSend(reply)) {
+                text = ""
+                Toast.makeText(context, "Reply sent", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Couldn't send that", Toast.LENGTH_SHORT).show()
+            }
+            sending = false
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextField(
+            value = text,
+            onValueChange = { new -> if (isEnter(text, new)) send() else text = new },
+            placeholder = { Text("Reply to ${peerName.ifBlank { "them" }}…") },
+            maxLines = 4,
+            shape = RoundedCornerShape(24.dp),
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Sentences,
+                imeAction = ImeAction.Send,
+            ),
+            keyboardActions = KeyboardActions(onSend = { send() }),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = Color.White.copy(alpha = 0.14f),
+                unfocusedContainerColor = Color.White.copy(alpha = 0.14f),
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedPlaceholderColor = Color.White.copy(alpha = 0.6f),
+                unfocusedPlaceholderColor = Color.White.copy(alpha = 0.6f),
+                cursorColor = Color.White,
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+            ),
+            modifier = Modifier.weight(1f),
+        )
+        if (text.isNotBlank()) {
+            Spacer(Modifier.width(8.dp))
+            FilledIconButton(onClick = { send() }, enabled = canSend) {
+                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send reply")
+            }
         }
     }
 }
@@ -991,7 +1071,11 @@ fun ViewOnceRow(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () -> 
     Spacer(Modifier.height(2.dp))
 }
 
-/** Plays a decrypted video from memory with the standard controls. */
+/**
+ * Plays a decrypted video from memory. Tap to pause or play; drag the bar under the top bar to seek.
+ * The controls are drawn in Compose rather than by the player view, so a sideways swipe over a
+ * video still moves the viewer to the next photo or video.
+ */
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier, play: Boolean = true) {
@@ -1006,12 +1090,78 @@ fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier, play: Boolean 
             playWhenReady = play
         }
     }
+    var playing by remember(id) { mutableStateOf(play) }
+    var position by remember(id) { mutableFloatStateOf(0f) }
+    var seeking by remember(id) { mutableStateOf(false) }
     LaunchedEffect(play) { if (!play) player.pause() }
-    DisposableEffect(id) { onDispose { player.release() } }
-    AndroidView(
-        factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
-        modifier = modifier,
-    )
+    DisposableEffect(id) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying || player.playWhenReady }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    LaunchedEffect(id) {
+        while (true) {
+            val d = player.duration
+            if (!seeking && d > 0) position = (player.currentPosition.toFloat() / d).coerceIn(0f, 1f)
+            delay(200)
+        }
+    }
+    Box(modifier) {
+        AndroidView(
+            factory = { ctx -> PlayerView(ctx).apply { useController = false; this.player = player } },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(id) {
+                    detectTapGestures {
+                        if (player.isPlaying || player.playWhenReady) {
+                            player.pause()
+                        } else {
+                            if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                            player.play()
+                        }
+                    }
+                },
+        )
+        if (!playing) {
+            Icon(
+                Icons.Filled.PlayArrow,
+                contentDescription = "Play",
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(64.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                    .padding(10.dp),
+            )
+        }
+        Slider(
+            value = position,
+            onValueChange = { seeking = true; position = it },
+            onValueChangeFinished = {
+                val d = player.duration
+                if (d > 0) player.seekTo((position * d).toLong())
+                seeking = false
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = Color.White,
+                inactiveTrackColor = Color.White.copy(alpha = 0.3f),
+            ),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp, start = 16.dp, end = 16.dp)
+                .fillMaxWidth(),
+        )
+    }
 }
 
 fun savedMessage(m: MessageEntity): String = when (m.kind) {

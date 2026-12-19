@@ -843,7 +843,9 @@ private fun ReelCard(
     val colors = LocalBubbleColors.current
     val container = LocalContext.current.appContainer
     val full by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, preview?.id, preview?.mediaState, preview?.mediaFile) {
-        value = if (preview != null && preview.mediaState == MessageEntity.MEDIA_READY && preview.mediaFile != null) {
+        // While uploading, the sender already has the file, so show it instead of the blurry thumb.
+        val loadable = preview?.mediaState == MessageEntity.MEDIA_READY || preview?.mediaState == MessageEntity.MEDIA_UPLOADING
+        value = if (preview != null && loadable && preview.mediaFile != null) {
             container.photos.bitmap(preview, full = false)
         } else {
             null
@@ -899,12 +901,15 @@ private fun ReelCard(
                 ) {
                     Icon(Icons.Filled.PlayArrow, null, tint = Color(0xFF3A3A3A), modifier = Modifier.size(16.dp))
                 }
-                // Without a picture, say what it is and whose it is, so the card isn't blank.
-                if (picture == null) {
+                // Whose reel it is, always; without a picture or username, at least what it is.
+                val label = link.account?.let { "@$it" } ?: if (picture == null) link.kind else null
+                if (label != null) {
                     Text(
-                        link.account?.let { "@$it" } ?: link.kind,
+                        label,
                         color = Color.White,
-                        style = MaterialTheme.typography.titleSmall,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            shadow = androidx.compose.ui.graphics.Shadow(Color.Black.copy(alpha = 0.6f), blurRadius = 6f),
+                        ),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

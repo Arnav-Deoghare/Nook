@@ -162,6 +162,15 @@ class AppContainer(private val app: Application) {
         }
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
+        // Copies of the same photo or video share one file; this folds together ones saved before that.
+        appScope.launch {
+            ready.first { it }
+            try {
+                chat.shareOldMedia()
+            } catch (e: Exception) {
+                Log.w("NookMedia", "Sharing old media failed: ${e.message}")
+            }
+        }
         // Every sticker or GIF either of you sends goes into the sticker panel.
         appScope.launch {
             ready.first { it }
