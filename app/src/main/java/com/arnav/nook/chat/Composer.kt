@@ -2,6 +2,8 @@ package com.arnav.nook.chat
 
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -11,10 +13,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.produceState
@@ -33,7 +37,9 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.ui.focus.onFocusChanged
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
@@ -378,15 +384,57 @@ private fun StickerPanel(
         val shown = all
         when {
             shown == null -> Unit
-            shown.isEmpty() -> PanelNote("Stickers and GIFs you or they send show up here")
+            shown.isEmpty() -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.weight(1f)) { PanelNote("Stickers and GIFs you or they send show up here") }
+                ImportFromWhatsApp()
+            }
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(4),
                 contentPadding = PaddingValues(8.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
+                item(span = { GridItemSpan(maxLineSpan) }) { ImportFromWhatsApp() }
                 items(shown, key = { it.name }) { s -> StickerCell(s, onSend) }
             }
         }
+    }
+}
+
+/** Copies WhatsApp's stickers into the panel: you allow its sticker folder once, Nook does the rest. */
+@Composable
+private fun ImportFromWhatsApp() {
+    val context = LocalContext.current
+    val container = context.appContainer
+    val done by container.stickers.importing.collectAsState()
+    val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { folder ->
+        if (folder == null) return@rememberLauncherForActivityResult
+        val app = context.applicationContext
+        // Runs in the app, not this panel, so closing the panel doesn't stop it.
+        container.appScope.launch {
+            val r = container.stickers.importFolder(folder)
+            val text = when {
+                r == null -> "Couldn't read that folder"
+                r.added + r.skipped + r.failed == 0 -> "No stickers in that folder. Pick \"WhatsApp Stickers\"."
+                else -> buildString {
+                    append(if (r.added == 1) "1 sticker imported" else "${r.added} stickers imported")
+                    if (r.skipped > 0) append(", ${r.skipped} skipped (already here or removed)")
+                    if (r.failed > 0) append(", ${r.failed} couldn't be read")
+                }
+            }
+            withContext(Dispatchers.Main) { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
+        }
+    }
+    TextButton(
+        enabled = done == null,
+        onClick = {
+            try {
+                pickFolder.launch(StickerStore.WHATSAPP_FOLDER)
+            } catch (e: Exception) {
+                Toast.makeText(context, "This phone has no folder picker", Toast.LENGTH_SHORT).show()
+            }
+        },
+    ) {
+        Text(done?.let { "Importing\u2026 $it" } ?: "Import from WhatsApp")
     }
 }
 

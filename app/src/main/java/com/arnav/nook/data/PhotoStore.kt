@@ -9,6 +9,7 @@ import android.graphics.drawable.Drawable
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.LruCache
 import com.arnav.nook.crypto.KeyVault
@@ -508,23 +509,101 @@ class StickerStore(private val context: Context) {
     }
 
     /** Saves a sticker or GIF unless it's already here or was removed. Returns true if it was new. */
-    suspend fun add(plain: ByteArray, mime: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun add(plain: ByteArray, mime: String): Boolean {
+        val added = save(plain, mime)
+        if (added) _changes.value++
+        return added
+    }
+
+    /** [add] without telling the panel, so a big import can do that once. [savedAt] sets its place in the panel. */
+    private suspend fun save(plain: ByteArray, mime: String, savedAt: Long = 0): Boolean = withContext(Dispatchers.IO) {
         val ext = MIME_EXT[mime] ?: return@withContext false
         if (plain.isEmpty() || plain.size > MAX_BYTES) return@withContext false
         val hash = Primitives.hex(Primitives.sha256(plain)).take(32)
-        val added = lock.withLock {
+        lock.withLock {
             val target = File(dir, "$hash.$ext")
             if (target.exists() || hash in removed()) {
                 false
             } else {
                 val tmp = File(dir, "$hash.tmp")
                 tmp.writeBytes(MediaCrypto.seal(key, plain))
+                if (savedAt > 0) tmp.setLastModified(savedAt)
                 tmp.renameTo(target)
             }
         }
-        if (added) _changes.value++
-        added
     }
+
+    /** What an import did: stickers saved, ones already here (or removed before), and files that couldn't be read. */
+    class ImportResult(val added: Int, val skipped: Int, val failed: Int)
+
+    private val _importing = MutableStateFlow<Int?>(null)
+    /** How many files a running import has gone through, or null when none is running. */
+    val importing: StateFlow<Int?> = _importing
+
+    /**
+     * Copies every WebP sticker in a folder you picked (WhatsApp's sticker folder) into the panel,
+     * subfolders included. Each keeps its file date, so newer ones come first. Nothing in the
+     * folder is changed. Returns null if the folder can't be read or an import is already running.
+     */
+    suspend fun importFolder(tree: Uri): ImportResult? = withContext(Dispatchers.IO) {
+        if (!_importing.compareAndSet(null, 0)) return@withContext null
+        try {
+            var added = 0
+            var skipped = 0
+            var failed = 0
+            for ((uri, modified) in webpFiles(tree)) {
+                val bytes = try {
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                } catch (e: Exception) {
+                    null
+                }
+                when {
+                    bytes == null || !isWebp(bytes) || bytes.size > MAX_BYTES -> failed++
+                    save(bytes, "image/webp", modified) -> added++
+                    else -> skipped++
+                }
+                _importing.value = added + skipped + failed
+            }
+            if (added > 0) _changes.value++
+            ImportResult(added, skipped, failed)
+        } catch (e: Exception) {
+            _changes.value++ // some may have been saved before it stopped
+            null
+        } finally {
+            _importing.value = null
+        }
+    }
+
+    /** The .webp files under a picked folder, with their dates. Hidden folders (statuses) are left alone. */
+    private fun webpFiles(tree: Uri): List<Pair<Uri, Long>> {
+        val found = ArrayList<Pair<Uri, Long>>()
+        val folders = ArrayDeque(listOf(DocumentsContract.getTreeDocumentId(tree)))
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        while (folders.isNotEmpty()) {
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folders.removeFirst())
+            context.contentResolver.query(children, columns, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    when {
+                        name.startsWith(".") -> Unit
+                        c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR -> folders.addLast(id)
+                        name.endsWith(".webp", ignoreCase = true) ->
+                            found.add(DocumentsContract.buildDocumentUriUsingTree(tree, id) to c.getLong(3))
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private fun isWebp(b: ByteArray): Boolean =
+        b.size > 12 && String(b, 0, 4, Charsets.US_ASCII) == "RIFF" && String(b, 8, 4, Charsets.US_ASCII) == "WEBP"
 
     /** Saves the stickers and GIFs among these chat messages that aren't saved yet. */
     suspend fun importFrom(messages: List<MessageEntity>, photos: PhotoStore) {
@@ -593,6 +672,11 @@ class StickerStore(private val context: Context) {
 
     companion object {
         const val REMOVED = "removed.txt"
+        /** Where WhatsApp keeps stickers from your chats; the folder picker opens here if it can. */
+        val WHATSAPP_FOLDER: Uri = DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Stickers",
+        )
         private const val MAX_BYTES = 15_000_000
         private const val PREVIEW_PX = 160
         private val MIME_EXT = mapOf("image/gif" to "gif", "image/webp" to "webp", "image/png" to "png")
