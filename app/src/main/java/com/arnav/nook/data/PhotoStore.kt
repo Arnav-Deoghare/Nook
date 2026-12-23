@@ -650,14 +650,70 @@ class StickerStore(private val context: Context) {
         return bmp
     }
 
-    /** Takes it out of the panel for good, even if it's still in the chat. */
-    suspend fun remove(s: Saved) = withContext(Dispatchers.IO) {
+    /** Takes these (by [Saved.name]) out of the panel for good, even if they're still in the chat. */
+    suspend fun remove(names: Set<String>) = withContext(Dispatchers.IO) {
         lock.withLock {
-            removedFile.appendText(s.name.substringBeforeLast('.') + "\n")
-            File(dir, s.name).delete()
+            removedFile.appendText(names.joinToString("") { it.substringBeforeLast('.') + "\n" })
+            names.forEach { File(dir, it).delete() }
+            writeUses(readUses().filter { it.first !in names })
         }
-        previews.remove(s.name)
+        names.forEach { previews.remove(it) }
         _changes.value++
+    }
+
+    /** What the panel shows. [others] holds the stickers that aren't in [recent] or [mostUsed]. */
+    class Sections(val recent: List<Saved>, val mostUsed: List<Saved>, val others: List<Saved>, val gifs: List<Saved>) {
+        val noStickers: Boolean get() = recent.isEmpty() && mostUsed.isEmpty() && others.isEmpty()
+    }
+
+    suspend fun sections(): Sections {
+        val (gifs, stickers) = list().partition { it.isGif }
+        val uses = withContext(Dispatchers.IO) { lock.withLock { readUses() } }
+        val byName = stickers.associateBy { it.name }
+        val recent = uses.sortedByDescending { it.second }.map { it.first }.distinct()
+            .mapNotNull { byName[it] }.take(RECENT_COUNT)
+        val since = System.currentTimeMillis() - MOST_USED_MS
+        // Sent once isn't "most used": those would only repeat the recent ones.
+        val mostUsed = uses.filter { it.second >= since }.groupBy { it.first }
+            .filter { it.value.size > 1 && it.key in byName }
+            .entries
+            .sortedWith(compareByDescending<Map.Entry<String, List<Pair<String, Long>>>> { it.value.size }.thenByDescending { e -> e.value.maxOf { it.second } })
+            .take(MOST_USED_COUNT)
+            .mapNotNull { byName[it.key] }
+        val above = (recent + mostUsed).mapTo(HashSet()) { it.name }
+        return Sections(recent, mostUsed, stickers.filter { it.name !in above }, gifs)
+    }
+
+    /** Notes that you just sent this sticker, for the recent and most used parts of the panel. */
+    suspend fun markUsed(plain: ByteArray, mime: String) = withContext(Dispatchers.IO) {
+        val ext = MIME_EXT[mime] ?: return@withContext
+        val name = Primitives.hex(Primitives.sha256(plain)).take(32) + "." + ext
+        val now = System.currentTimeMillis()
+        lock.withLock {
+            val uses = readUses() + (name to now)
+            // Older sends only matter as each sticker's last one.
+            val last = uses.groupBy { it.first }.mapValues { e -> e.value.maxOf { it.second } }
+            writeUses(uses.filter { it.second >= now - MOST_USED_MS || it.second == last[it.first] })
+        }
+        _changes.value++
+    }
+
+    /** (file name, time sent) pairs. Sealed like the stickers, and in the backup with them. Call under [lock]. */
+    private fun readUses(): List<Pair<String, Long>> = try {
+        val f = File(dir, USES)
+        if (!f.exists()) emptyList()
+        else MediaCrypto.open(key, f.readBytes())!!.decodeToString().lines().mapNotNull { line ->
+            val time = line.substringAfter(' ', "").toLongOrNull()
+            if (time == null) null else line.substringBefore(' ') to time
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    private fun writeUses(uses: List<Pair<String, Long>>) {
+        val tmp = File(dir, "$USES.tmp")
+        tmp.writeBytes(MediaCrypto.seal(key, uses.joinToString("\n") { "${it.first} ${it.second}" }.toByteArray()))
+        tmp.renameTo(File(dir, USES))
     }
 
     fun deleteAll() {
@@ -672,6 +728,10 @@ class StickerStore(private val context: Context) {
 
     companion object {
         const val REMOVED = "removed.txt"
+        private const val USES = "used.bin"
+        const val RECENT_COUNT = 6
+        private const val MOST_USED_COUNT = 8
+        private const val MOST_USED_MS = 30L * 24 * 60 * 60 * 1000
         /** Where WhatsApp keeps stickers from your chats; the folder picker opens here if it can. */
         val WHATSAPP_FOLDER: Uri = DocumentsContract.buildDocumentUri(
             "com.android.externalstorage.documents",

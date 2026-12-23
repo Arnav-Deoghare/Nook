@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.TextButton
@@ -34,8 +35,9 @@ import com.arnav.nook.data.Klipy
 import com.arnav.nook.data.StickerStore
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -96,12 +98,15 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -111,8 +116,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -354,9 +361,9 @@ fun Composer(
 }
 
 /**
- * The sticker panel, in the keyboard's place. "Your stickers" holds every sticker and GIF either
- * of you has sent (tap to send, hold to remove; the message in the chat stays). "Search" looks
- * them up on KLIPY.
+ * The sticker panel, in the keyboard's place: every sticker and GIF either of you has sent, plus
+ * imported ones, on two tabs at the bottom (tap to send, hold to remove or select; the message in
+ * the chat stays). The search button looks them up on KLIPY.
  */
 @Composable
 private fun StickerPanel(
@@ -365,47 +372,197 @@ private fun StickerPanel(
     onSearchFocus: (Boolean) -> Unit,
 ) {
     val stickers = LocalContext.current.appContainer.stickers
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
     val version by stickers.changes.collectAsState()
-    val all by produceState<List<StickerStore.Saved>?>(null, version) { value = stickers.list() }
+    val sections by produceState<StickerStore.Sections?>(null, version) { value = stickers.sections() }
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    // Names of the ticked stickers, or null when not selecting.
+    var selection by remember { mutableStateOf<Set<String>?>(null) }
+    var confirmRemove by remember { mutableStateOf(false) }
+    val gifs = tab == 1
+    fun closeSearch() {
+        focus.clearFocus()
+        searching = false
+    }
+    BackHandler(enabled = searching) { closeSearch() }
+    BackHandler(enabled = selection != null) { selection = null }
+
     Column(
         Modifier
             .fillMaxWidth()
-            .height(300.dp),
+            // Shorter while searching, when the keyboard is up as well.
+            .height(if (searching) 300.dp else 340.dp),
     ) {
-        TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Your stickers") })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Search") })
-        }
-        if (tab == 1) {
-            KlipySearch(onSendFound, onSearchFocus)
-            return@Column
-        }
-        val shown = all
-        when {
-            shown == null -> Unit
-            shown.isEmpty() -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.weight(1f)) { PanelNote("Stickers and GIFs you or they send show up here") }
-                ImportFromWhatsApp()
+        if (searching) {
+            KlipySearch(gifs, onClose = { closeSearch() }, onSend = onSendFound, onSearchFocus = onSearchFocus)
+        } else {
+            val picked = selection
+            if (picked != null) {
+                SelectionBar(picked.size, onCancel = { selection = null }, onRemove = { confirmRemove = true })
+            } else {
+                PanelBar(gifs, onSearch = { searching = true }, onSelect = { selection = emptySet() })
             }
-            else -> LazyVerticalGrid(
-                columns = GridCells.Fixed(4),
-                contentPadding = PaddingValues(8.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                item(span = { GridItemSpan(maxLineSpan) }) { ImportFromWhatsApp() }
-                items(shown, key = { it.name }) { s -> StickerCell(s, onSend) }
+            Box(Modifier.weight(1f)) {
+                sections?.let { all ->
+                    if (if (gifs) all.gifs.isEmpty() else all.noStickers) {
+                        PanelNote(if (gifs) "GIFs you or they send show up here" else "Stickers you or they send show up here")
+                    } else {
+                        StickerGrid(all, gifs, picked, onSend, onSelection = { selection = it })
+                    }
+                }
+            }
+        }
+        TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
+            Tab(selected = !gifs, onClick = { tab = 0; selection = null }, text = { Text("Stickers") })
+            Tab(selected = gifs, onClick = { tab = 1; selection = null }, text = { Text("GIFs") })
+        }
+    }
+
+    val names = selection
+    if (confirmRemove && !names.isNullOrEmpty()) {
+        val what = if (gifs) "GIF" else "sticker"
+        AlertDialog(
+            onDismissRequest = { confirmRemove = false },
+            title = { Text(if (names.size == 1) "Remove 1 $what?" else "Remove ${names.size} ${what}s?") },
+            text = { Text("They leave this panel for good, even if you import from WhatsApp again. Messages in the chat stay.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmRemove = false
+                        selection = null
+                        scope.launch { stickers.remove(names) }
+                    },
+                ) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+/** The top of the panel: what's shown, then search and the three-dot menu. */
+@Composable
+private fun PanelBar(gifs: Boolean, onSearch: () -> Unit, onSelect: () -> Unit) {
+    val importing by LocalContext.current.appContainer.stickers.importing.collectAsState()
+    val importFromWhatsApp = rememberWhatsAppImport()
+    var menu by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            importing?.let { "Importing\u2026 $it" } ?: if (gifs) "GIFs" else "Stickers",
+            style = MaterialTheme.typography.titleSmall,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onSearch) {
+            Icon(Icons.Filled.Search, contentDescription = if (gifs) "Search GIFs" else "Search stickers")
+        }
+        Box {
+            IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
+            NookMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text("Import from WhatsApp") },
+                    leadingIcon = { Icon(NookIcons.StickerOutline, null) },
+                    enabled = importing == null,
+                    onClick = { menu = false; importFromWhatsApp() },
+                )
+                DropdownMenuItem(
+                    text = { Text("Select") },
+                    leadingIcon = { Icon(Icons.Filled.Check, null) },
+                    onClick = { menu = false; onSelect() },
+                )
             }
         }
     }
 }
 
+/** Takes the top bar's place while selecting. */
+@Composable
+private fun SelectionBar(count: Int, onCancel: () -> Unit, onRemove: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "Stop selecting") }
+        Text("$count selected", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        IconButton(onClick = onRemove, enabled = count > 0) {
+            Icon(Icons.Filled.Delete, contentDescription = "Remove selected")
+        }
+    }
+}
+
+/** Stickers in three parts: recently used, most used, then the rest. GIFs are one plain grid. */
+@Composable
+private fun StickerGrid(
+    all: StickerStore.Sections,
+    gifs: Boolean,
+    selection: Set<String>?,
+    onSend: (StickerStore.Saved) -> Unit,
+    onSelection: (Set<String>) -> Unit,
+) {
+    val cell: @Composable (StickerStore.Saved) -> Unit = { s ->
+        StickerCell(
+            s,
+            selected = selection?.contains(s.name),
+            onClick = {
+                when {
+                    selection == null -> onSend(s)
+                    s.name in selection -> onSelection(selection - s.name)
+                    else -> onSelection(selection + s.name)
+                }
+            },
+            onSelect = { onSelection(setOf(s.name)) },
+        )
+    }
+    // Each tab keeps its own scroll position.
+    key(gifs) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(4),
+            contentPadding = PaddingValues(8.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (gifs) {
+                items(all.gifs, key = { it.name }) { cell(it) }
+                return@LazyVerticalGrid
+            }
+            if (all.recent.isNotEmpty()) {
+                item(key = "recent", span = { GridItemSpan(maxLineSpan) }) {
+                    Column {
+                        SectionTitle("Recently used")
+                        Row(Modifier.fillMaxWidth()) {
+                            for (i in 0 until StickerStore.RECENT_COUNT) {
+                                Box(Modifier.weight(1f)) { all.recent.getOrNull(i)?.let { s -> key(s.name) { cell(s) } } }
+                            }
+                        }
+                    }
+                }
+            }
+            if (all.mostUsed.isNotEmpty()) {
+                item(key = "most", span = { GridItemSpan(maxLineSpan) }) { SectionTitle("Most used in the last 30 days") }
+                // A sticker can be in both parts above, so its key says which one this is.
+                items(all.mostUsed, key = { "most-" + it.name }) { cell(it) }
+            }
+            if (all.others.isNotEmpty()) {
+                if (all.recent.isNotEmpty() || all.mostUsed.isNotEmpty()) {
+                    item(key = "others", span = { GridItemSpan(maxLineSpan) }) { SectionTitle("All other stickers") }
+                }
+                items(all.others, key = { it.name }) { cell(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, top = 6.dp, bottom = 2.dp),
+    )
+}
+
 /** Copies WhatsApp's stickers into the panel: you allow its sticker folder once, Nook does the rest. */
 @Composable
-private fun ImportFromWhatsApp() {
+private fun rememberWhatsAppImport(): () -> Unit {
     val context = LocalContext.current
     val container = context.appContainer
-    val done by container.stickers.importing.collectAsState()
     val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { folder ->
         if (folder == null) return@rememberLauncherForActivityResult
         val app = context.applicationContext
@@ -424,17 +581,12 @@ private fun ImportFromWhatsApp() {
             withContext(Dispatchers.Main) { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
         }
     }
-    TextButton(
-        enabled = done == null,
-        onClick = {
-            try {
-                pickFolder.launch(StickerStore.WHATSAPP_FOLDER)
-            } catch (e: Exception) {
-                Toast.makeText(context, "This phone has no folder picker", Toast.LENGTH_SHORT).show()
-            }
-        },
-    ) {
-        Text(done?.let { "Importing\u2026 $it" } ?: "Import from WhatsApp")
+    return {
+        try {
+            pickFolder.launch(StickerStore.WHATSAPP_FOLDER)
+        } catch (e: Exception) {
+            Toast.makeText(context, "This phone has no folder picker", Toast.LENGTH_SHORT).show()
+        }
     }
 }
 
@@ -452,44 +604,49 @@ private fun PanelNote(text: String) {
 
 /** KLIPY search. Empty until something is searched: one search is one request, nothing else asks. */
 @Composable
-private fun ColumnScope.KlipySearch(onSend: (Klipy.Found) -> Unit, onSearchFocus: (Boolean) -> Unit) {
+private fun ColumnScope.KlipySearch(
+    gifs: Boolean,
+    onClose: () -> Unit,
+    onSend: (Klipy.Found) -> Unit,
+    onSearchFocus: (Boolean) -> Unit,
+) {
     val focus = LocalFocusManager.current
+    val box = remember { FocusRequester() }
     var query by rememberSaveable { mutableStateOf("") }
-    var gifs by rememberSaveable { mutableStateOf(false) }
-    // The search actually run: (words, gifs). Changing either runs it again.
-    var asked by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
-    val results by produceState<Result<List<Klipy.Found>>?>(null, asked) {
+    // The words actually searched for. Changing them or the tab runs the search again.
+    var asked by remember { mutableStateOf<String?>(null) }
+    val results by produceState<Result<List<Klipy.Found>>?>(null, asked, gifs) {
         value = null
-        asked?.let { a -> value = runCatching { Klipy.search(a.first, a.second) } }
+        asked?.let { a -> value = runCatching { Klipy.search(a, gifs) } }
     }
     fun run() {
         val q = query.trim()
-        if (q.isNotEmpty()) asked = q to gifs
+        if (q.isNotEmpty()) asked = q
         focus.clearFocus()
     }
-    if (!Klipy.enabled) {
-        PanelNote("Search needs a KLIPY key. Add NOOK_KLIPY_KEY to local.properties and rebuild.")
-        return
-    }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    DisposableEffect(Unit) { onDispose { onSearchFocus(false) } }
+    Row(Modifier.fillMaxWidth().padding(end = 8.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search") }
+        if (!Klipy.enabled) return@Row
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            placeholder = { Text("Search KLIPY") },
+            placeholder = { Text(if (gifs) "Search GIFs on KLIPY" else "Search stickers on KLIPY") },
             singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { run() }),
-            modifier = Modifier.weight(1f).onFocusChanged { onSearchFocus(it.isFocused) },
+            modifier = Modifier.weight(1f).focusRequester(box).onFocusChanged { onSearchFocus(it.isFocused) },
         )
-        Spacer(Modifier.width(6.dp))
-        FilterChip(selected = !gifs, onClick = { gifs = false; asked?.let { asked = it.first to false } }, label = { Text("Stickers") })
-        Spacer(Modifier.width(4.dp))
-        FilterChip(selected = gifs, onClick = { gifs = true; asked?.let { asked = it.first to true } }, label = { Text("GIFs") })
+        LaunchedEffect(Unit) { box.requestFocus() }
+    }
+    if (!Klipy.enabled) {
+        Box(Modifier.weight(1f)) { PanelNote("Search needs a KLIPY key. Add NOOK_KLIPY_KEY to local.properties and rebuild.") }
+        return
     }
     val r = results
     Box(Modifier.weight(1f)) {
         when {
-            asked == null -> PanelNote("Search for a sticker or GIF")
+            asked == null -> PanelNote(if (gifs) "Search for a GIF" else "Search for a sticker")
             r == null -> Unit
             r.isFailure -> PanelNote("Couldn't reach KLIPY. Check your connection, or try again later.")
             r.getOrThrow().isEmpty() -> PanelNote("Nothing found")
@@ -536,7 +693,13 @@ private fun FoundCell(f: Klipy.Found, onSend: (Klipy.Found) -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun StickerCell(s: StickerStore.Saved, onSend: (StickerStore.Saved) -> Unit) {
+private fun StickerCell(
+    s: StickerStore.Saved,
+    /** Ticked or not while selecting; null when not selecting. */
+    selected: Boolean?,
+    onClick: () -> Unit,
+    onSelect: () -> Unit,
+) {
     val stickers = LocalContext.current.appContainer.stickers
     val scope = rememberCoroutineScope()
     val bitmap by produceState<Bitmap?>(null, s.name) { value = stickers.preview(s) }
@@ -547,19 +710,33 @@ private fun StickerCell(s: StickerStore.Saved, onSend: (StickerStore.Saved) -> U
             .padding(4.dp)
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
-                onClickLabel = "Send",
-                onLongClickLabel = "Remove",
-                onClick = { onSend(s) },
-                onLongClick = { menu = true },
+                onClickLabel = if (selected == null) "Send" else "Select",
+                onLongClickLabel = "Remove or select",
+                onClick = onClick,
+                onLongClick = { if (selected == null) menu = true else onClick() },
             ),
         contentAlignment = Alignment.Center,
     ) {
         bitmap?.let {
             Image(
                 bitmap = it.asImageBitmap(),
-                contentDescription = if (s.isGif) "GIF" else "Sticker",
+                contentDescription = (if (s.isGif) "GIF" else "Sticker") + if (selected == true) ", selected" else "",
                 contentScale = if (s.isGif) ContentScale.Crop else ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().alpha(if (selected == true) 0.5f else 1f),
+            )
+        }
+        if (selected == true) {
+            Icon(
+                Icons.Filled.Check,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(2.dp)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+                    .padding(2.dp),
             )
         }
         NookMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -568,8 +745,13 @@ private fun StickerCell(s: StickerStore.Saved, onSend: (StickerStore.Saved) -> U
                 leadingIcon = { Icon(Icons.Filled.Delete, null) },
                 onClick = {
                     menu = false
-                    scope.launch { stickers.remove(s) }
+                    scope.launch { stickers.remove(setOf(s.name)) }
                 },
+            )
+            DropdownMenuItem(
+                text = { Text("Select") },
+                leadingIcon = { Icon(Icons.Filled.Check, null) },
+                onClick = { menu = false; onSelect() },
             )
         }
     }

@@ -792,7 +792,10 @@ fun ChatScreen(
                             ),
                             caption = "", viewOnce = false, replyTo = if (sent == 0) replyId else null,
                         )
-                        if (ok) sent++
+                        if (ok) {
+                            sent++
+                            container.stickers.markUsed(p.jpeg, mime)
+                        }
                     }
                     if (sent > 0) container.kickMedia()
                     // The keyboard's read permission lasts as long as this object does.
