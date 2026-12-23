@@ -81,6 +81,7 @@ import com.arnav.nook.data.PhotoStore
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.kind
 import com.arnav.nook.data.db.PeerEntity
+import com.arnav.nook.data.db.groupId
 import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.preview
 import com.arnav.nook.transport.Notifications
@@ -100,16 +101,40 @@ private sealed class ChatRow {
     class Notice(val m: MessageEntity) : ChatRow() {
         override val key: String get() = m.id
     }
-    class Msg(val m: MessageEntity, val firstInGroup: Boolean, val lastInGroup: Boolean, val day: String) : ChatRow() {
-        override val key: String get() = m.id
+    /** A message, or a stack of photos: then [m] stands for all of [stack]. */
+    class Msg(
+        val m: MessageEntity,
+        val firstInGroup: Boolean,
+        val lastInGroup: Boolean,
+        val day: String,
+        val stack: List<MessageEntity> = emptyList(),
+    ) : ChatRow() {
+        override val key: String get() = m.groupId
+        val all: List<MessageEntity> get() = stack.ifEmpty { listOf(m) }
     }
+
+    fun holds(id: String): Boolean = key == id || (this is Msg && all.any { it.id == id })
 }
+
+/** What a stack looks like as one message: its first photo, with whatever reactions any of them got. */
+private fun leadOf(stack: List<MessageEntity>): MessageEntity = stack.first().copy(
+    status = stack.minOf { it.status },
+    myReaction = stack.firstNotNullOfOrNull { it.myReaction },
+    theirReaction = stack.firstNotNullOfOrNull { it.theirReaction },
+)
 
 /** A new day, or an hour or more of quiet, starts a new block with its own small time label. */
 private fun newBlock(a: MessageEntity, b: MessageEntity): Boolean =
     Format.dayKey(a.localAt) != Format.dayKey(b.localAt) || b.localAt - a.localAt >= 60 * 60 * 1000L
 
-private fun buildRows(messages: List<MessageEntity>): List<ChatRow> {
+private fun buildRows(all: List<MessageEntity>): List<ChatRow> {
+    // Photos of one stack become a single row, where the first of them arrived. Deleted ones drop out
+    // of the stack, unless that would leave nothing.
+    val stacks = all.filter { it.stackId != null }.groupBy { it.groupId }.mapValues { (_, photos) ->
+        val kept = photos.filter { !it.deleted }.ifEmpty { photos.take(1) }
+        kept.sortedBy { it.stackIndex }
+    }
+    val messages = all.distinctBy { it.groupId }.map { m -> stacks[m.stackId]?.let(::leadOf) ?: m }
     val out = ArrayList<ChatRow>(messages.size + 8)
     var dayLabel = ""
     for ((i, m) in messages.withIndex()) {
@@ -125,7 +150,7 @@ private fun buildRows(messages: List<MessageEntity>): List<ChatRow> {
         }
         val first = prev == null || prev.system || prev.outgoing != m.outgoing || newBlock(prev, m)
         val last = next == null || next.system || next.outgoing != m.outgoing || newBlock(m, next)
-        out.add(ChatRow.Msg(m, first, last, dayLabel))
+        out.add(ChatRow.Msg(m, first, last, dayLabel, stacks[m.stackId].orEmpty()))
     }
     out.reverse()
     return out
@@ -150,6 +175,8 @@ fun ChatScreen(
     val allMessages by chat.chatMessages.collectAsState(initial = null)
     val scheduled by chat.scheduledMessages.collectAsState(initial = emptyList())
     val connection by container.connection.collectAsState()
+    val laptopConnected by container.laptopConnected.collectAsState()
+    val laptopConfirmed by container.settings.laptopConfirmed.collectAsState()
     val directState by container.direct.state.collectAsState()
     val showConnectionType by container.settings.showConnectionType.collectAsState()
     val sendProblem by container.sendProblem.collectAsState()
@@ -267,15 +294,16 @@ fun ChatScreen(
     // New messages: follow along if you're at the bottom (or it's yours); otherwise count them on the button.
     var unseen by remember { mutableIntStateOf(0) }
     var lastSeenId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(messages.lastOrNull()?.id) {
+    // The photos of a stack count as one new message.
+    LaunchedEffect(messages.lastOrNull()?.groupId) {
         val newest = messages.lastOrNull() ?: return@LaunchedEffect
         val first = lastSeenId == null
-        if (lastSeenId != null && lastSeenId != newest.id) {
+        if (lastSeenId != null && lastSeenId != newest.groupId) {
             if (atBottom || newest.outgoing) listState.animateScrollToItem(0) else unseen++
         } else if (first && jumpTo == null) {
             listState.scrollToItem(0)
         }
-        lastSeenId = newest.id
+        lastSeenId = newest.groupId
     }
     LaunchedEffect(atBottom) { if (atBottom) unseen = 0 }
 
@@ -290,7 +318,7 @@ fun ChatScreen(
     // Jump to a message picked from search, starred, or a reply quote, and flash it.
     var highlighted by remember { mutableStateOf<String?>(null) }
     val jump: (String) -> Unit = { id ->
-        val index = rows.indexOfFirst { it.key == id }
+        val index = rows.indexOfFirst { it.holds(id) }
         if (index < 0) {
             Toast.makeText(context, "That message is no longer here", Toast.LENGTH_SHORT).show()
         } else {
@@ -301,7 +329,7 @@ fun ChatScreen(
                 if (index > 0 && lift > 0f) listState.animateScrollBy(-lift)
                 // Two soft flashes.
                 repeat(2) {
-                    highlighted = id
+                    highlighted = rows[index].key
                     delay(550)
                     highlighted = null
                     delay(250)
@@ -325,13 +353,18 @@ fun ChatScreen(
     val neverHeardBack = loaded && messages.isNotEmpty() && messages.none { !it.outgoing && !it.system }
     var showScheduled by remember { mutableStateOf(false) }
     var viewingId by rememberSaveable { mutableStateOf<String?>(null) }
+    // Set while the viewer was opened from a stack: it then swipes through that stack only.
+    var viewingStack by rememberSaveable { mutableStateOf<String?>(null) }
     // Photos, files and links, opened by tapping their name at the top.
     var sharedOpen by rememberSaveable { mutableStateOf(false) }
 
     // ---------------------------------------------------------------- selection
     var selectedIds by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(byId) { selectedIds = selectedIds.filterTo(HashSet()) { it in byId } }
-    val selected = remember(selectedIds, byId) { selectedIds.mapNotNull { byId[it] }.sortedBy { it.localAt } }
+    // A stack is selected as one message, by the photo that stands for it.
+    val selectable = remember(rows) { rows.filterIsInstance<ChatRow.Msg>().associateBy { it.m.id } }
+    LaunchedEffect(selectable) { selectedIds = selectedIds.filterTo(HashSet()) { it in selectable } }
+    val selectedRows = remember(selectedIds, selectable) { selectedIds.mapNotNull { selectable[it] }.sortedBy { it.m.localAt } }
+    val selected = remember(selectedRows) { selectedRows.map { it.m } }
     var confirmDelete by remember { mutableStateOf(false) }
     var infoFor by remember { mutableStateOf<String?>(null) }
     val clearSelection = { selectedIds = emptySet() }
@@ -343,15 +376,19 @@ fun ChatScreen(
         editingId = null
     }
 
+    // In a stack, a reaction changes where it already is, or else goes on the photo standing for the stack.
+    val reactionTarget: (String) -> String = { id ->
+        selectable[id]?.stack?.firstOrNull { it.myReaction != null }?.id ?: id
+    }
     val actions = remember(rows) {
         BubbleActions(
             onReply = { m -> editingId = null; replyingToId = m.id },
             onReact = { m, e ->
                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                scope.launch { chat.react(m.id, e); container.kickOutbox() }
+                scope.launch { chat.react(reactionTarget(m.id), e); container.kickOutbox() }
             },
             onJumpTo = jump,
-            onOpenMedia = { m -> viewingId = m.id },
+            onOpenMedia = { m -> viewingStack = m.stackId; viewingId = m.id },
             onRetryMedia = { m -> scope.launch { chat.retryUpload(m.id); container.kickMedia() } },
             onToggleSelect = { m ->
                 if (!m.system) {
@@ -374,11 +411,24 @@ fun ChatScreen(
     LaunchedEffect(cameraOpen, photoSource) {
         if (cameraOpen || photoSource != null) hideKeyboard()
     }
-    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null) {
-            val type = context.contentResolver.getType(uri).orEmpty()
-            photoSource = if (type.startsWith("video")) PhotoSource.Video(uri) else PhotoSource.Gallery(uri)
+    // Two or more picked photos, waiting to be sent as one stack.
+    var photoStack by remember { mutableStateOf(emptyList<Uri>()) }
+    val pickContract = remember { ActivityResultContracts.PickMultipleVisualMedia(ChatRepository.MAX_STACK) }
+    val pickPhoto = rememberLauncherForActivityResult(pickContract) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        val (videos, photos) = uris.partition { context.contentResolver.getType(it).orEmpty().startsWith("video") }
+        when {
+            photos.isEmpty() -> photoSource = PhotoSource.Video(videos.first())
+            photos.size == 1 -> photoSource = PhotoSource.Gallery(photos.first())
+            // Older phones fall back to a picker that ignores the limit.
+            else -> photoStack = photos.take(ChatRepository.MAX_STACK)
         }
+        val note = when {
+            videos.isNotEmpty() && uris.size > 1 -> "Videos go one at a time, so " + if (photos.isEmpty()) "only the first was picked" else "only the photos were picked"
+            photos.size > ChatRepository.MAX_STACK -> "Only the first ${ChatRepository.MAX_STACK} photos were picked"
+            else -> null
+        }
+        if (note != null) Toast.makeText(context, note, Toast.LENGTH_LONG).show()
     }
     val launchGallery = {
         hideKeyboard()
@@ -514,7 +564,7 @@ fun ChatScreen(
                             canInfo = single != null,
                             canShare = selected.any { !it.deleted && !it.viewOnce },
                             canSave = single != null && single.hasMedia && !single.viewOnce &&
-                                single.mediaState == MessageEntity.MEDIA_READY && single.mediaFile != null,
+                                selectedRows.single().all.any { it.mediaState == MessageEntity.MEDIA_READY && it.mediaFile != null },
                             onClose = clearSelection,
                             onReply = {
                                 single?.let { editingId = null; replyingToId = it.id }
@@ -540,14 +590,20 @@ fun ChatScreen(
                                 clearSelection()
                             },
                             onShare = {
-                                val list = selected
+                                val list = selectedRows.flatMap { it.all }
                                 clearSelection()
                                 scope.launch { shareMessages(context, list) }
                             },
                             onSave = {
                                 val m = single
+                                val stack = selectedRows.singleOrNull()?.stack.orEmpty()
                                 clearSelection()
-                                if (m != null) {
+                                if (stack.size > 1) {
+                                    scope.launch {
+                                        val saved = stack.count { container.photos.saveToPhone(it) }
+                                        Toast.makeText(context, "Saved $saved of ${stack.size} photos", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else if (m != null) {
                                     scope.launch {
                                         val ok = container.photos.saveToPhone(m)
                                         Toast.makeText(context, if (ok) savedMessage(m) else "Couldn't save", Toast.LENGTH_SHORT).show()
@@ -563,6 +619,7 @@ fun ChatScreen(
                             showConnectionType -> when {
                                 directState == DirectLink.State.DIRECT -> "Direct"
                                 directState == DirectLink.State.CONNECTING -> "Relay · going direct…"
+                                laptopConnected && laptopConfirmed == container.settings.laptopKey(peer.pairedAt) -> "Laptop"
                                 connection == Connection.CONNECTED -> "Relay"
                                 else -> "Offline"
                             } + (sendProblem?.let { " · $it" } ?: "")
@@ -691,7 +748,8 @@ fun ChatScreen(
                         val m = single ?: return@ReactionStrip
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         clearSelection()
-                        scope.launch { chat.react(m.id, e); container.kickOutbox() }
+                        val target = reactionTarget(m.id)
+                        scope.launch { chat.react(target, e); container.kickOutbox() }
                     }
                 }
                 LazyColumn(
@@ -711,14 +769,15 @@ fun ChatScreen(
                                     peerName = peer.name,
                                     firstInGroup = row.firstInGroup,
                                     lastInGroup = row.lastInGroup,
-                                    highlighted = highlighted == row.m.id,
+                                    highlighted = highlighted == row.key,
                                     selected = row.m.id in selectedIds,
                                     selectionMode = selectedIds.isNotEmpty(),
                                     actions = actions,
                                     reveal = reveal,
-                                    status = if (row.m.id == statusFor?.id) statusLabel(row.m.status) else null,
+                                    status = if (statusFor != null && row.holds(statusFor.id)) statusLabel(row.m.status) else null,
                                     reactionBar = if (single != null && !single.deleted && single.id == row.m.id) reactionBar else null,
                                     style = bubbleStyle,
+                                    stack = row.stack,
                                 )
                             }
                         }
@@ -890,7 +949,7 @@ fun ChatScreen(
         }
 
         // ---------------------------------------------------------------- full-screen layers
-        if (cameraOpen && photoSource == null) {
+        if (cameraOpen && photoSource == null && photoStack.isEmpty()) {
             CameraScreen(
                 onClose = { cameraOpen = false },
                 onCaptured = { bitmap -> photoSource = PhotoSource.Camera(bitmap) },
@@ -921,23 +980,48 @@ fun ChatScreen(
             )
         }
 
+        if (photoStack.isNotEmpty()) {
+            StackComposeScreen(
+                uris = photoStack,
+                onCancel = { photoStack = emptyList() },
+                onSend = { photos, caption ->
+                    val replyId = replyingToId
+                    photoStack = emptyList()
+                    cameraOpen = false
+                    replyingToId = null
+                    // Not tied to this screen, so leaving the chat can't cut a stack short.
+                    container.appScope.launch {
+                        val queued = if (photos.size == 1) {
+                            if (chat.sendMedia(photos[0], caption, viewOnce = false, replyTo = replyId)) 1 else 0
+                        } else {
+                            chat.sendStack(photos, caption, replyId)
+                        }
+                        if (queued > 0) container.kickMedia()
+                        if (queued < photos.size) withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Couldn't send ${photos.size - queued} of ${photos.size} photos", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+            )
+        }
+
         if (sharedOpen) {
             BackHandler(enabled = viewingId == null) { sharedOpen = false }
             MediaFilesScreen(
                 messages = messages,
                 peerName = peer.name,
                 onBack = { sharedOpen = false },
-                onOpenMedia = { m -> viewingId = m.id },
+                onOpenMedia = { m -> viewingStack = null; viewingId = m.id },
             )
         }
 
         val viewing = viewingId?.let { byId[it] }
         if (viewing != null) {
-            val album = remember(messages) {
+            val album = remember(messages, viewingStack) {
                 messages.filter {
-                    !it.deleted && !it.viewOnce && it.mediaFile != null && !it.isKeyboardImage &&
+                    (viewingStack == null || it.stackId == viewingStack) && !it.deleted && !it.viewOnce && it.mediaFile != null && !it.isKeyboardImage &&
                         (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
-                }
+                }.let { list -> if (viewingStack == null) list else list.sortedBy { it.stackIndex } }
             }
             PhotoViewer(
                 m = viewing,
@@ -988,9 +1072,9 @@ fun ChatScreen(
     }
 
     if (confirmDelete) {
-        val targets = selected
+        val targets = selectedRows.flatMap { it.all }
         DeleteDialog(
-            count = targets.size,
+            count = selected.size,
             canDeleteForBoth = targets.isNotEmpty() && targets.all { it.outgoing && !it.deleted && !it.system },
             onForBoth = {
                 confirmDelete = false

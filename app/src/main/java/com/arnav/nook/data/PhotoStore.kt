@@ -376,8 +376,6 @@ class PhotoStore(private val context: Context) {
     /** The decrypted bytes of any media, in memory only. */
     suspend fun plainBytes(m: MessageEntity): ByteArray? = jpeg(m)
 
-    suspend fun saveToGallery(m: MessageEntity): Boolean = saveToPhone(m)
-
     /**
      * Saves a readable copy outside Nook: photos to Pictures/Nook, videos to Movies/Nook, voice
      * notes and files to Download/Nook. Not allowed for view-once media. That copy is not encrypted.

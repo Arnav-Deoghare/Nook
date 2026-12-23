@@ -1,11 +1,14 @@
 package com.arnav.nook.chat
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,11 +33,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -42,8 +49,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.max
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.kind
@@ -58,6 +69,109 @@ fun MediaContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () ->
         MessageEntity.KIND_VIDEO -> if (m.viewOnce) ViewOnceRow(m, fg, onOpen, onRetry) else VideoContent(m, fg, onOpen, onRetry)
         MessageEntity.KIND_VOICE -> VoiceContent(m, fg, onRetry)
         MessageEntity.KIND_FILE -> FileContent(m, fg, onRetry)
+    }
+}
+
+/** Size of one print in a stack, without its white border. */
+private fun printSize(m: MessageEntity): DpSize {
+    val ratio = if (m.mediaWidth > 0 && m.mediaHeight > 0) (m.mediaWidth.toFloat() / m.mediaHeight).coerceIn(0.7f, 1.5f) else 1f
+    return if (ratio >= 1f) DpSize(196.dp, 196.dp / ratio) else DpSize(210.dp * ratio, 210.dp)
+}
+
+/**
+ * Photos sent together, drawn like a small pile of printed photos: the first on top, up to two more
+ * peeking out behind it, and a count. A tap opens the first photo that's on this phone, or retries
+ * the ones that didn't send.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun StackContent(
+    photos: List<MessageEntity>,
+    fg: Color,
+    onOpen: (MessageEntity) -> Unit,
+    onRetry: (List<MessageEntity>) -> Unit,
+    onLongPress: () -> Unit,
+) {
+    val prints = photos.take(3)
+    val failed = photos.filter { it.mediaState == MessageEntity.MEDIA_FAILED }
+    val ready = photos.filter { it.mediaState == MessageEntity.MEDIA_READY && it.mediaFile != null }
+    val sending = photos.count { it.mediaState == MessageEntity.MEDIA_UPLOADING }
+    val arriving = photos.any { it.mediaState == MessageEntity.MEDIA_DOWNLOADING }
+    // Some piles lean left and others right, but each one always looks the same.
+    val lean = if ((photos.first().stackId.hashCode() and 1) == 0) 1f else -1f
+    val height = prints.fold(0.dp) { h, m -> max(h, printSize(m).height) } + 52.dp
+    Box(
+        Modifier
+            .width(260.dp)
+            .height(height)
+            .semantics { contentDescription = "Stack of ${photos.size} photos" }
+            .combinedClickable(
+                onLongClick = onLongPress,
+                onClick = {
+                    if (failed.isNotEmpty()) onRetry(failed) else ready.firstOrNull()?.let(onOpen)
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        for (i in prints.indices.reversed()) {
+            val (angle, shift) = when (i) {
+                0 -> -2f to 0.dp
+                1 -> 5f to 9.dp
+                else -> -8f to (-9).dp
+            }
+            Print(
+                prints[i],
+                Modifier
+                    .offset(x = shift * lean)
+                    .rotate(angle * lean),
+            )
+        }
+        when {
+            failed.isNotEmpty() -> Overlay("${failed.size} not sent. Tap to retry")
+            sending > 0 -> Overlay("Sending ${photos.size - sending + 1} of ${photos.size}")
+            arriving && ready.isEmpty() -> CircularProgressIndicator(
+                Modifier
+                    .size(44.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                    .padding(9.dp),
+                color = Color.White,
+                strokeWidth = 2.dp,
+            )
+            ready.isEmpty() -> Overlay("Photos expired on the relay")
+        }
+        Text(
+            "${photos.size}",
+            color = Color.White,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp)
+                .background(Color.Black.copy(alpha = 0.65f), CircleShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+    photos.firstOrNull { it.mediaState == MessageEntity.MEDIA_UPLOADING && it.mediaError != null }?.let { MediaProblem(it, fg) }
+}
+
+/** One photo of a stack with a white border, like a print. Blurred until it's on this phone. */
+@Composable
+private fun Print(m: MessageEntity, modifier: Modifier) {
+    val container = LocalContext.current.appContainer
+    val bitmap by produceState<Bitmap?>(null, m.id, m.mediaState, m.mediaFile) {
+        value = if (m.mediaState == MessageEntity.MEDIA_READY && m.mediaFile != null) container.photos.bitmap(m, full = false) else null
+    }
+    val thumb = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb) }
+    Box(
+        modifier
+            .shadow(4.dp, RoundedCornerShape(3.dp))
+            .background(Color.White)
+            .padding(7.dp)
+            .size(printSize(m))
+            .background(Color(0xFFE4E4E4)),
+    ) {
+        (bitmap ?: thumb)?.let {
+            Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
     }
 }
 
@@ -100,8 +214,8 @@ private fun VideoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetr
                     .background(Color.Black.copy(alpha = 0.5f), CircleShape),
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(32.dp)) }
-            MessageEntity.MEDIA_FAILED -> Pill("Not sent. Tap to retry")
-            else -> Pill("Video expired on the relay")
+            MessageEntity.MEDIA_FAILED -> Overlay("Not sent. Tap to retry")
+            else -> Overlay("Video expired on the relay")
         }
         if (m.mediaDuration > 0) {
             Text(
@@ -274,18 +388,6 @@ private fun MediaProblem(m: MessageEntity, fg: Color) {
     if (m.mediaState == MessageEntity.MEDIA_UPLOADING && err != null) {
         Text(err, style = MaterialTheme.typography.labelSmall, color = fg.copy(alpha = 0.7f), modifier = Modifier.padding(top = 4.dp))
     }
-}
-
-@Composable
-private fun Pill(text: String) {
-    Text(
-        text,
-        color = Color.White,
-        style = MaterialTheme.typography.labelMedium,
-        modifier = Modifier
-            .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-    )
 }
 
 /** Opens a received or sent file in another app ("Open with"). */

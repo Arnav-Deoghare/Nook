@@ -5,6 +5,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
+ * A private ntfy server of your own, such as one on a laptop. [url] is blank when there is none.
+ * [at] is when it was set (epoch millis): when the two phones disagree, the later one wins.
+ */
+class LaptopRelay(val url: String, val token: String, val at: Long) {
+    val isSet: Boolean get() = url.isNotBlank()
+}
+
+/**
  * Non-secret preferences. Keys and messages never go here; they live in the encrypted database.
  * Every value is a StateFlow so screens and the relay service react to changes immediately.
  */
@@ -41,10 +49,17 @@ class SettingsStore(context: Context) {
     private val _myInstagram = str(MY_INSTAGRAM, "")
     private val _peerInstagram = str(PEER_INSTAGRAM, "")
     private val _profileDirty = bool(PROFILE_DIRTY, false)
-    private val _profileVersion = int(PROFILE_VERSION, 0)
     private val _themeDirty = bool(THEME_DIRTY, false)
     private val _themeAt = long(THEME_AT, 0L)
     private val _showConnectionType = bool(SHOW_CONNECTION_TYPE, false)
+    private val _laptop = MutableStateFlow(
+        LaptopRelay(
+            prefs.getString(LAPTOP_URL, "").orEmpty(),
+            prefs.getString(LAPTOP_TOKEN, "").orEmpty(),
+            prefs.getLong(LAPTOP_AT, 0L),
+        )
+    )
+    private val _laptopConfirmed = str(LAPTOP_CONFIRMED, "")
 
     val dark: StateFlow<Boolean> = _dark
     val appLock: StateFlow<Boolean> = _appLock
@@ -57,6 +72,10 @@ class SettingsStore(context: Context) {
     val showConnectionType: StateFlow<Boolean> = _showConnectionType
     val relayUrl: StateFlow<String> = _relayUrl
     val relayToken: StateFlow<String> = _relayToken
+    /** Your own relay, tried before [relayUrl]. Shared by both phones; see [LaptopRelay]. */
+    val laptop: StateFlow<LaptopRelay> = _laptop
+    /** [laptopKey] of the setup the other phone said it listens to; anything else means "not yet". */
+    val laptopConfirmed: StateFlow<String> = _laptopConfirmed
     val askedBattery: StateFlow<Boolean> = _askedBattery
     val introSeen: StateFlow<Boolean> = _introSeen
 
@@ -88,8 +107,6 @@ class SettingsStore(context: Context) {
     val peerInstagram: StateFlow<String> = _peerInstagram
     /** Your profile changed (or you paired) and the other phone hasn't been sent it yet. */
     val profileDirty: StateFlow<Boolean> = _profileDirty
-    /** Bumped whenever a profile photo file changes, so the screens reload it. */
-    val profileVersion: StateFlow<Int> = _profileVersion
     /** You changed the chat's look (dark, accent, bubbles, wallpaper) and the other phone hasn't been sent it yet. */
     val themeDirty: StateFlow<Boolean> = _themeDirty
     /** When the chat's look last changed, on either phone (epoch millis). The newer change wins. */
@@ -117,7 +134,6 @@ class SettingsStore(context: Context) {
     fun setMyInstagram(v: String) { _myInstagram.value = v; prefs.edit().putString(MY_INSTAGRAM, v).apply() }
     fun setPeerInstagram(v: String) { _peerInstagram.value = v; prefs.edit().putString(PEER_INSTAGRAM, v).apply() }
     fun setProfileDirty(v: Boolean) { _profileDirty.value = v; prefs.edit().putBoolean(PROFILE_DIRTY, v).apply() }
-    fun bumpProfileVersion() { val n = _profileVersion.value + 1; _profileVersion.value = n; prefs.edit().putInt(PROFILE_VERSION, n).apply() }
     fun setThemeDirty(v: Boolean) { _themeDirty.value = v; prefs.edit().putBoolean(THEME_DIRTY, v).apply() }
     fun setThemeAt(v: Long) { _themeAt.value = v; prefs.edit().putLong(THEME_AT, v).apply() }
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
@@ -150,6 +166,32 @@ class SettingsStore(context: Context) {
         _relayToken.value = token.trim()
         prefs.edit().putString(RELAY_URL, clean).putString(RELAY_TOKEN, token.trim()).apply()
     }
+
+    fun setLaptop(relay: LaptopRelay) {
+        _laptop.value = relay
+        prefs.edit()
+            .putString(LAPTOP_URL, relay.url).putString(LAPTOP_TOKEN, relay.token).putLong(LAPTOP_AT, relay.at)
+            .apply()
+    }
+
+    /** Names one laptop setup within one pairing, so changing either starts the handshake afresh. */
+    fun laptopKey(pairedAt: Long): String = "$pairedAt:${_laptop.value.at}"
+
+    fun setLaptopConfirmed(key: String) {
+        _laptopConfirmed.value = key
+        prefs.edit().putString(LAPTOP_CONFIRMED, key).apply()
+    }
+
+    /** [laptopKey] of the setup this phone last told the other phone about. */
+    var laptopTold: String
+        get() = prefs.getString(LAPTOP_TOLD, "").orEmpty()
+        set(v) = prefs.edit().putString(LAPTOP_TOLD, v).apply()
+
+    /** Id of the last laptop event handled for [key], or null to ask for everything it still holds. */
+    fun laptopCursor(key: String): String? =
+        prefs.getString(LAPTOP_CURSOR, null)?.takeIf { it.startsWith("$key|") }?.substringAfter('|')
+
+    fun setLaptopCursor(key: String, eventId: String) = prefs.edit().putString(LAPTOP_CURSOR, "$key|$eventId").apply()
 
     fun clear() {
         prefs.edit().clear().commit()
@@ -211,6 +253,12 @@ class SettingsStore(context: Context) {
         private const val SHOW_CONNECTION_TYPE = "show_connection_type"
         private const val RELAY_URL = "relay_url"
         private const val RELAY_TOKEN = "relay_token"
+        private const val LAPTOP_URL = "laptop_url"
+        private const val LAPTOP_TOKEN = "laptop_token"
+        private const val LAPTOP_AT = "laptop_at"
+        private const val LAPTOP_CONFIRMED = "laptop_confirmed"
+        private const val LAPTOP_TOLD = "laptop_told"
+        private const val LAPTOP_CURSOR = "laptop_cursor"
         private const val ASKED_BATTERY = "asked_battery"
         private const val INTRO_SEEN = "intro_seen"
         private const val ACCENT = "accent"
@@ -229,7 +277,6 @@ class SettingsStore(context: Context) {
         private const val MY_INSTAGRAM = "my_instagram"
         private const val PEER_INSTAGRAM = "peer_instagram"
         private const val PROFILE_DIRTY = "profile_dirty"
-        private const val PROFILE_VERSION = "profile_version"
         private const val THEME_DIRTY = "theme_dirty"
         private const val THEME_AT = "theme_at"
 
@@ -243,6 +290,6 @@ class SettingsStore(context: Context) {
             s = s.removePrefix("@").trim().trimEnd('/')
             return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
         }
-        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY)
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR)
     }
 }

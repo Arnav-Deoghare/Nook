@@ -19,7 +19,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.filled.Check
@@ -72,10 +71,8 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -168,6 +165,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     val showConnectionType by s.showConnectionType.collectAsState()
     val relayUrl by s.relayUrl.collectAsState()
     val relayToken by s.relayToken.collectAsState()
+    val laptop by s.laptop.collectAsState()
     val accent by s.accent.collectAsState()
     val wallpaper by s.wallpaper.collectAsState()
     val bubbleStyle by s.bubbleStyle.collectAsState()
@@ -225,6 +223,8 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     var name by remember(peer.name) { mutableStateOf(peer.name) }
     var urlDraft by remember(relayUrl) { mutableStateOf(relayUrl) }
     var tokenDraft by remember(relayToken) { mutableStateOf(relayToken) }
+    var laptopUrlDraft by remember(laptop) { mutableStateOf(laptop.url) }
+    var laptopTokenDraft by remember(laptop) { mutableStateOf(laptop.token) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmWipe by remember { mutableStateOf(false) }
     var confirmRepair by remember { mutableStateOf(false) }
@@ -538,6 +538,41 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                                 }
                                 if (relayUrl != SettingsStore.DEFAULT_RELAY) {
                                     TextButton(onClick = { s.setRelay(SettingsStore.DEFAULT_RELAY, "") }) { Text("Reset to ntfy.sh") }
+                                }
+                            }
+                            // Your own relay, tried before the one above. The other phone gets it by itself.
+                            OutlinedTextField(
+                                value = laptopUrlDraft,
+                                onValueChange = { laptopUrlDraft = it },
+                                label = { Text("Laptop server (optional)") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = laptopTokenDraft,
+                                onValueChange = { laptopTokenDraft = it },
+                                label = { Text("Laptop access token") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (laptopUrlDraft.trim().trimEnd('/') != laptop.url || laptopTokenDraft.trim() != laptop.token) {
+                                    TextButton(onClick = {
+                                        val url = laptopUrlDraft.trim()
+                                        if (url.isNotBlank() && !url.startsWith("https://")) {
+                                            Toast.makeText(context, "Use an https:// address", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            container.setLaptop(url, laptopTokenDraft)
+                                        }
+                                    }) { Text("Save laptop") }
+                                }
+                                if (laptop.isSet) {
+                                    TextButton(onClick = { container.setLaptop("", "") }) { Text("Remove laptop") }
                                 }
                             }
                         }

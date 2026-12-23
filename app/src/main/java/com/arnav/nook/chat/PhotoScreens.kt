@@ -35,9 +35,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,7 +48,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
@@ -66,6 +65,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -107,6 +107,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
@@ -346,20 +347,11 @@ fun PhotoComposeScreen(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextField(
+                SendField(
                     value = caption,
-                    onValueChange = { new ->
-                        // The keyboard's Enter key sends instead of starting a new line.
-                        if (isEnter(caption, new)) send() else caption = new
-                    },
-                    placeholder = { Text("Add a caption") },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(24.dp),
-                    keyboardOptions = KeyboardOptions(
-                        capitalization = KeyboardCapitalization.Sentences,
-                        imeAction = ImeAction.Send,
-                    ),
-                    keyboardActions = KeyboardActions(onSend = { send() }),
+                    onChange = { caption = it },
+                    onSend = { send() },
+                    placeholder = "Add a caption",
                     colors = TextFieldDefaults.colors(
                         focusedIndicatorColor = Color.Transparent,
                         unfocusedIndicatorColor = Color.Transparent,
@@ -374,6 +366,140 @@ fun PhotoComposeScreen(
                     enabled = canSend,
                     modifier = Modifier.size(52.dp),
                 ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send photo") }
+            }
+        }
+    }
+}
+
+/** A photo picked for a stack; [media] is filled in once it's ready to send. */
+private class StackPick(val uri: Uri, val key: Int) {
+    var media by mutableStateOf<ChatRepository.MediaOut?>(null)
+}
+
+/** Several picked photos before they go out as one stack: swipe through, remove any, add a caption. */
+@Composable
+fun StackComposeScreen(
+    uris: List<Uri>,
+    onCancel: () -> Unit,
+    onSend: (List<ChatRepository.MediaOut>, String) -> Unit,
+) {
+    val context = LocalContext.current
+    val container = context.appContainer
+    val picks = remember(uris) { uris.mapIndexed { i, uri -> StackPick(uri, i) }.toMutableStateList() }
+    var caption by remember { mutableStateOf("") }
+    val pager = rememberPagerState { picks.size }
+
+    LaunchedEffect(uris) {
+        var failed = 0
+        for (pick in picks.toList()) {
+            if (pick !in picks) continue // removed while the others were being prepared
+            try {
+                val p = container.photos.prepare(pick.uri)
+                pick.media = ChatRepository.MediaOut(
+                    MessageEntity.KIND_PHOTO, p.jpeg, p.width, p.height, thumb = p.thumb, mime = "image/jpeg",
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed++
+                picks.remove(pick)
+            }
+        }
+        if (failed > 0) {
+            Toast.makeText(context, if (failed == 1) "Couldn't open 1 photo" else "Couldn't open $failed photos", Toast.LENGTH_SHORT).show()
+        }
+        if (picks.isEmpty()) onCancel()
+    }
+    BackHandler(onBack = onCancel)
+    val ready = picks.count { it.media != null }
+    val tooLong = !container.chat.captionFits(caption)
+    val canSend = picks.isNotEmpty() && ready == picks.size && !tooLong
+    val send = { if (canSend) onSend(picks.mapNotNull { it.media }, caption) }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .blockTouchesBelow()
+    ) {
+        HorizontalPager(
+            state = pager,
+            key = { picks.getOrNull(it)?.key ?: -1 - it },
+            modifier = Modifier.fillMaxSize(),
+        ) { i ->
+            val media = picks.getOrNull(i)?.media
+            val bitmap by produceState<Bitmap?>(null, media) {
+                value = media?.let {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        BitmapFactory.decodeByteArray(it.plain, 0, it.plain.size)
+                    }
+                }
+            }
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val bmp = bitmap
+                if (bmp != null) {
+                    Image(bmp.asImageBitmap(), "Photo to send", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                } else {
+                    CircularProgressIndicator()
+                }
+            }
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.4f))
+                .statusBarsPadding()
+                .padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "Cancel", tint = Color.White) }
+            Text(
+                "${(pager.currentPage + 1).coerceAtMost(picks.size)} of ${picks.size}",
+                color = Color.White,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = {
+                if (picks.size > 1) picks.removeAt(pager.currentPage.coerceIn(picks.indices)) else onCancel()
+            }) { Text("Remove", color = Color.White) }
+        }
+
+        Column(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(8.dp)
+        ) {
+            if (tooLong || ready < picks.size) {
+                Text(
+                    if (tooLong) "Caption too long" else "Preparing photos… $ready of ${picks.size}",
+                    color = if (tooLong) MaterialTheme.colorScheme.error else Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(start = 12.dp, bottom = 6.dp),
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SendField(
+                    value = caption,
+                    onChange = { caption = it },
+                    onSend = { send() },
+                    placeholder = "Add a caption",
+                    colors = TextFieldDefaults.colors(
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                    ),
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                FilledIconButton(
+                    onClick = { send() },
+                    enabled = canSend,
+                    modifier = Modifier.size(52.dp),
+                ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send photos") }
             }
         }
     }
@@ -413,6 +539,59 @@ private fun EditorBar(title: String, onCancel: () -> Unit, onDone: () -> Unit, m
     }
 }
 
+/** The full-screen black layer the crop and draw editors share, with the photo fitted inside it. */
+@Composable
+private fun EditorBox(
+    bitmap: Bitmap,
+    description: String,
+    onSize: (IntSize) -> Unit,
+    onCancel: () -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    BackHandler(onBack = onCancel)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .blockTouchesBelow()
+            .onSizeChanged(onSize)
+    ) {
+        Image(
+            bitmap = bitmap.asImageBitmap(),
+            contentDescription = description,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+        content()
+    }
+}
+
+/** The caption and reply box. The keyboard's Enter key sends instead of starting a new line. */
+@Composable
+private fun SendField(
+    value: String,
+    onChange: (String) -> Unit,
+    onSend: () -> Unit,
+    placeholder: String,
+    colors: TextFieldColors,
+    modifier: Modifier,
+) {
+    TextField(
+        value = value,
+        onValueChange = { new -> if (isEnter(value, new)) onSend() else onChange(new) },
+        placeholder = { Text(placeholder) },
+        maxLines = 4,
+        shape = RoundedCornerShape(24.dp),
+        keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.Sentences,
+            imeAction = ImeAction.Send,
+        ),
+        keyboardActions = KeyboardActions(onSend = { onSend() }),
+        colors = colors,
+        modifier = modifier,
+    )
+}
+
 /** Drag the corners (or the middle, to move it) to choose what part of the photo to keep. */
 @Composable
 private fun CropEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () -> Unit) {
@@ -420,20 +599,7 @@ private fun CropEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () ->
     // The part kept, as fractions of the photo's width and height.
     var crop by remember { mutableStateOf(Rect(0f, 0f, 1f, 1f)) }
     val reach = with(LocalDensity.current) { 40.dp.toPx() }
-    BackHandler(onBack = onCancel)
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .blockTouchesBelow()
-            .onSizeChanged { box = it }
-    ) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Photo to crop",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(),
-        )
+    EditorBox(bitmap, "Photo to crop", onSize = { box = it }, onCancel = onCancel) {
         val fit = fitRect(box, bitmap.width, bitmap.height)
         fun onScreen(c: Rect) = Rect(
             fit.left + c.left * fit.width, fit.top + c.top * fit.height,
@@ -512,20 +678,7 @@ private fun DrawEditor(bitmap: Bitmap, onDone: (Bitmap) -> Unit, onCancel: () ->
     val current = remember { mutableStateListOf<Offset>() }
     var color by remember { mutableStateOf(Color(0xFFFF3B30)) }
     val markerPx = with(LocalDensity.current) { 6.dp.toPx() }
-    BackHandler(onBack = onCancel)
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .blockTouchesBelow()
-            .onSizeChanged { box = it }
-    ) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Photo to draw on",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(),
-        )
+    EditorBox(bitmap, "Photo to draw on", onSize = { box = it }, onCancel = onCancel) {
         val fit = fitRect(box, bitmap.width, bitmap.height)
         val scale = if (fit.isEmpty) 1f else fit.width / bitmap.width
         fun toPhoto(p: Offset) = Offset((p.x - fit.left) / scale, (p.y - fit.top) / scale)
@@ -789,17 +942,11 @@ private fun ViewerReplyBar(peerName: String, onSend: suspend (String) -> Boolean
         Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextField(
+        SendField(
             value = text,
-            onValueChange = { new -> if (isEnter(text, new)) send() else text = new },
-            placeholder = { Text("Reply to ${peerName.ifBlank { "them" }}…") },
-            maxLines = 4,
-            shape = RoundedCornerShape(24.dp),
-            keyboardOptions = KeyboardOptions(
-                capitalization = KeyboardCapitalization.Sentences,
-                imeAction = ImeAction.Send,
-            ),
-            keyboardActions = KeyboardActions(onSend = { send() }),
+            onChange = { text = it },
+            onSend = { send() },
+            placeholder = "Reply to ${peerName.ifBlank { "them" }}…",
             colors = TextFieldDefaults.colors(
                 focusedContainerColor = Color.White.copy(alpha = 0.14f),
                 unfocusedContainerColor = Color.White.copy(alpha = 0.14f),
@@ -1017,7 +1164,7 @@ private fun StickerContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
 }
 
 @Composable
-private fun Overlay(text: String) {
+fun Overlay(text: String) {
     Text(
         text,
         color = Color.White,

@@ -12,12 +12,12 @@ import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.NookDatabase
 import com.arnav.nook.data.db.OutboxEntity
 import com.arnav.nook.data.db.PeerEntity
-import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.kind
 import com.arnav.nook.data.db.preview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
 import java.util.UUID
@@ -36,7 +36,14 @@ class Received(
     val theme: PeerTheme? = null,
     /** An offer or answer for the direct link (see [com.arnav.nook.transport.DirectLink]). */
     val signal: JSONObject? = null,
-)
+    /** The laptop relay as the other phone has it set up, which also means that phone listens there. */
+    val laptop: LaptopRelay? = null,
+) {
+    /** It decrypted: really from the other phone, and not seen before. */
+    var genuine = false
+    /** The other phone is waiting to hear that this arrived, if it came through the laptop. */
+    var wantsReceipt = false
+}
 
 /** What their phone said about them: [photoUrl]/[photoKey]/[photoHash] are null when they have no photo. */
 class PeerProfile(val instagram: String, val photoUrl: String?, val photoKey: ByteArray?, val photoHash: String?)
@@ -85,6 +92,12 @@ class PeerTheme(
  *                                        the wallpaper photo (encrypted on the relay) when w is a photo.
  *   {"t":"rt","k","sid","ts","sdp"}      direct link setup: k = "o" offer or "a" answer, sid = attempt id,
  *                                        sdp = compressed WebRTC session description. Never shown in the chat.
+ *   {"t":"ls","u","k","at"}              laptop relay: u = its address ("" = none), k = access token, at = when
+ *                                        it was set. Sent once this phone is connected to it, so it also
+ *                                        means "I listen there". Shared so only one person has to type it.
+ *   {"t":"lk","h":[...]}                 these envelopes reached me through the laptop (see [envelopeId]).
+ *                                        Sent directly, never queued.
+ *   {"t":"lq"}                           are you there? Only its "lk" matters. Sent directly, never queued.
  *
  * A photo's u is an https:// relay address, or "nookdirect:<hash>" when the file was pushed over the
  * direct link and is already on the other phone.
@@ -351,12 +364,6 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         messages.update(m.copy(starred = starred))
     }
 
-    suspend fun toggleStar(id: String) {
-        val m = messages.get(id) ?: return
-        if (m.deleted || m.system) return
-        messages.update(m.copy(starred = !m.starred))
-    }
-
     /** Queues my profile for the other phone. [photo] is (relay url, key, hash), or null for no photo. */
     suspend fun sendProfile(instagram: String, photo: Triple<String, ByteArray, String>?): Boolean = lock.withLock {
         db.withTransaction {
@@ -420,18 +427,39 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
      * Builds a "typing" envelope to post straight away (never queued: a late typing signal is
      * useless). The ratchet copes fine if this one is lost.
      */
-    suspend fun typingEnvelope(): OutboxEntity? = lock.withLock {
-        var out: OutboxEntity? = null
+    suspend fun typingEnvelope(): OutboxEntity? =
+        signalEnvelope(JSONObject().put("t", "ty").put("ts", System.currentTimeMillis()))
+
+    // ---------------------------------------------------------------- laptop relay
+
+    /** Tells the other phone about the laptop relay, or that it's gone when its address is blank. */
+    suspend fun sendLaptop(relay: LaptopRelay): Boolean = lock.withLock {
         db.withTransaction {
-            val peer = peers.get() ?: return@withTransaction
-            val payload = JSONObject().put("t", "ty").put("ts", System.currentTimeMillis()).toString().toByteArray()
-            val enc = Session.encrypt(peer.session(), payload)
-            peers.put(peer.with(enc.state))
-            out = OutboxEntity(topic = peer.outboxTopic, payload = b64(enc.envelope), messageId = null)
+            enqueue(JSONObject().put("t", "ls").put("u", relay.url).put("k", relay.token).put("at", relay.at))
+        }
+    }
+
+    /** Builds the receipt for envelopes that came through the laptop. */
+    suspend fun receiptEnvelope(ids: List<String>): OutboxEntity? =
+        signalEnvelope(JSONObject().put("t", "lk").put("h", JSONArray(ids)))
+
+    /** Builds an "are you there?" for the laptop relay; any receipt answers it. */
+    suspend fun pingEnvelope(): OutboxEntity? = signalEnvelope(JSONObject().put("t", "lq"))
+
+    /** The laptop took it: the message counts as sent, but its envelope stays until it's confirmed. */
+    suspend fun markHeld(item: OutboxEntity) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            db.outboxDao().markHeld(item.seq, now)
+            item.messageId?.let { messages.markPosted(it, now) }
             Unit
         }
-        out
     }
+
+    /** When the laptop took the oldest envelope that is still unconfirmed, or null if there's none. */
+    suspend fun oldestHeldAt(): Long? = db.outboxDao().oldestHeldAt()
+
+    suspend fun addNotice(text: String) = insertNotice(text)
 
     /**
      * Marks incoming messages read. Returns true if a read receipt was queued (so the caller can
@@ -466,8 +494,11 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 return@withTransaction
             }
             peers.put(peer.with(dec.state, relayId ?: peer.lastRelayId))
+            result.genuine = true
             val json = try { JSONObject(String(dec.plaintext)) } catch (e: Exception) { return@withTransaction }
             result = handle(json, peer)
+            result.genuine = true
+            result.wantsReceipt = json.optString("t") !in NO_RECEIPT
             Unit
         }
         result
@@ -521,12 +552,13 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             }
             "p" -> {
                 val ex = json.optLong("ex", 0)
-                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
+                val key = unbase64(json.optString("k"))
                 val url = json.optString("u")
                 val viewOnce = json.optBoolean("vo", false)
                 val kind = json.optInt("kd", MessageEntity.KIND_PHOTO).let {
                     if (it in MessageEntity.KIND_PHOTO..MessageEntity.KIND_FILE) it else MessageEntity.KIND_FILE
                 }
+                val stackId = json.optString("si").takeIf { it.length in 1..64 && kind == MessageEntity.KIND_PHOTO && !viewOnce }
                 val msg = MessageEntity(
                     id = targetId.ifBlank { UUID.randomUUID().toString() },
                     outgoing = false,
@@ -536,6 +568,8 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     status = MessageEntity.UNREAD,
                     replyTo = json.optString("rp").ifBlank { null },
                     expireAt = if (ex > 0) now + ex * 1000 else null,
+                    stackId = stackId,
+                    stackIndex = if (stackId != null) json.optInt("sx").coerceIn(0, MAX_STACK - 1) else 0,
                     isPhoto = kind == MessageEntity.KIND_PHOTO,
                     viewOnce = viewOnce && (kind == MessageEntity.KIND_PHOTO || kind == MessageEntity.KIND_VIDEO),
                     mediaKind = kind,
@@ -543,9 +577,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     mediaMime = json.optString("mt").ifBlank { null },
                     mediaSize = json.optLong("sz"),
                     mediaDuration = json.optLong("du"),
-                    waveform = json.optString("wf").ifBlank { null }?.let {
-                        try { Base64.getDecoder().decode(it) } catch (e: Exception) { null }
-                    },
+                    waveform = json.optString("wf").ifBlank { null }?.let(::unbase64),
                     mediaState = if (key != null && key.size == 32 &&
                         (url.startsWith("https://") || url.startsWith(DIRECT_URL_PREFIX))
                     ) {
@@ -558,9 +590,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     mediaHash = json.optString("h"),
                     mediaWidth = json.optInt("w"),
                     mediaHeight = json.optInt("ht"),
-                    thumb = if (viewOnce) null else json.optString("th").ifBlank { null }?.let {
-                        try { Base64.getDecoder().decode(it) } catch (e: Exception) { null }
-                    },
+                    thumb = if (viewOnce) null else json.optString("th").ifBlank { null }?.let(::unbase64),
                 )
                 val inserted = messages.insert(msg) != -1L
                 return Received(message = if (inserted) msg else null, stopTyping = true)
@@ -571,17 +601,13 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             }
             "pf" -> {
                 val ig = SettingsStore.cleanInstagram(json.optString("ig"))
-                val url = json.optString("u").takeIf { it.startsWith("https://") }
-                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
-                val ok = url != null && key != null && key.size == 32
+                val photo = sharedPhoto(json)
                 return Received(
-                    profile = PeerProfile(ig, if (ok) url else null, if (ok) key else null, if (ok) json.optString("h") else null),
+                    profile = PeerProfile(ig, photo?.first, photo?.second, photo?.third),
                 )
             }
             "th" -> {
-                val url = json.optString("u").takeIf { it.startsWith("https://") }
-                val key = try { Base64.getDecoder().decode(json.optString("k")) } catch (e: Exception) { null }
-                val ok = url != null && key != null && key.size == 32
+                val photo = sharedPhoto(json)
                 insertNotice(peer.name + " changed the chat theme")
                 return Received(
                     theme = PeerTheme(
@@ -590,9 +616,9 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                         bubbleStyle = json.optInt("bs", -1),
                         wallpaper = json.optInt("w", -1),
                         at = json.optLong("at", now),
-                        photoUrl = if (ok) url else null,
-                        photoKey = if (ok) key else null,
-                        photoHash = if (ok) json.optString("h") else null,
+                        photoUrl = photo?.first,
+                        photoKey = photo?.second,
+                        photoHash = photo?.third,
                     ),
                 )
             }
@@ -601,9 +627,32 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 return Received(typing = kotlin.math.abs(now - ts) < 20_000)
             }
             "rt" -> return Received(signal = json)
+            "ls" -> {
+                val url = json.optString("u")
+                if (url.isBlank() || url.startsWith("https://")) {
+                    return Received(laptop = LaptopRelay(url, json.optString("k"), json.optLong("at")))
+                }
+            }
+            "lk" -> {
+                val ids = json.optJSONArray("h") ?: return Received()
+                val got = (0 until ids.length()).mapTo(HashSet()) { ids.optString(it) }
+                for (item in db.outboxDao().held()) {
+                    if (envelopeId(item.payload) in got) db.outboxDao().remove(item.seq)
+                }
+            }
         }
         return Received()
     }
+
+    /** The (url, key, hash) of a photo sent with a profile or theme, or null if there's none to fetch. */
+    private fun sharedPhoto(json: JSONObject): Triple<String, ByteArray, String>? {
+        val url = json.optString("u").takeIf { it.startsWith("https://") } ?: return null
+        val key = unbase64(json.optString("k"))?.takeIf { it.size == 32 } ?: return null
+        return Triple(url, key, json.optString("h"))
+    }
+
+    private fun unbase64(s: String): ByteArray? =
+        try { Base64.getDecoder().decode(s) } catch (e: Exception) { null }
 
     private suspend fun insertNotice(text: String) {
         val now = System.currentTimeMillis()
@@ -627,8 +676,13 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
 
     // ---------------------------------------------------------------- outbox and housekeeping
 
-    /** The oldest queued envelope, or null when everything has been delivered to the relay. */
-    suspend fun nextOutgoing(): OutboxEntity? = db.outboxDao().first()
+    /**
+     * The next envelope to post, or null when there's nothing to do. With [viaLaptop], envelopes the
+     * laptop took in the last [HELD_MS] are left alone, as the other phone may still confirm them.
+     * Without it they come along in their turn, so nothing overtakes what may be stuck on the laptop.
+     */
+    suspend fun nextOutgoing(viaLaptop: Boolean): OutboxEntity? =
+        if (viaLaptop) db.outboxDao().firstNotHeld(System.currentTimeMillis() - HELD_MS) else db.outboxDao().first()
 
     suspend fun markPosted(item: OutboxEntity) {
         db.withTransaction {
@@ -753,7 +807,14 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
      * Encrypts media into this phone's media folder and queues it for upload. The chat message
      * itself is sent once the relay has the encrypted file (see [completeUpload]).
      */
-    suspend fun sendMedia(media: MediaOut, caption: String, viewOnce: Boolean, replyTo: String?): Boolean {
+    suspend fun sendMedia(
+        media: MediaOut,
+        caption: String,
+        viewOnce: Boolean,
+        replyTo: String?,
+        stackId: String? = null,
+        stackIndex: Int = 0,
+    ): Boolean {
         val text = caption.trim()
         if (!captionFits(text)) return false
         if (media.plain.size > maxMediaBytes()) return false
@@ -796,10 +857,31 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 mediaSize = media.plain.size.toLong(),
                 mediaDuration = media.durationMs,
                 waveform = media.waveform,
+                stackId = stackId,
+                stackIndex = stackIndex,
             )
         )
         }
         return true
+    }
+
+    /**
+     * Sends up to [MAX_STACK] photos that show as one stack. Each is a message of its own with the
+     * same stack id, so one that fails can be retried alone and older Nook versions simply show
+     * separate photos. The first carries the caption and the reply. Returns how many were queued.
+     */
+    suspend fun sendStack(photos: List<MediaOut>, caption: String, replyTo: String?): Int {
+        val stackId = UUID.randomUUID().toString()
+        var queued = 0
+        for (photo in photos.take(MAX_STACK)) {
+            val first = queued == 0
+            val ok = sendMedia(
+                photo, if (first) caption else "", viewOnce = false, replyTo = if (first) replyTo else null,
+                stackId = stackId, stackIndex = queued,
+            )
+            if (ok) queued++
+        }
+        return queued
     }
 
     suspend fun pendingUploads(): List<MessageEntity> = messages.pendingUploads()
@@ -821,6 +903,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     .put("w", m.mediaWidth).put("ht", m.mediaHeight)
                 if (m.viewOnce) json.put("vo", true)
                 if (m.replyTo != null) json.put("rp", m.replyTo)
+                if (m.stackId != null) json.put("si", m.stackId).put("sx", m.stackIndex)
                 json.put("kd", m.kind)
                 m.mediaName?.let { json.put("n", it) }
                 m.mediaMime?.let { json.put("mt", it) }
@@ -950,10 +1033,22 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     private fun b64(bytes: ByteArray) = Base64.getEncoder().encodeToString(bytes)
 
     companion object {
+        /** How long the other phone gets to confirm an envelope on the laptop before it's sent again. */
+        const val HELD_MS = 60_000L
+
+        /** Types whose loss doesn't matter, or that would answer each other for ever. */
+        private val NO_RECEIPT = setOf("lk", "ty", "rt")
+
+        /** Names an envelope in a receipt. */
+        fun envelopeId(payload: String): String = MediaCrypto.digest(payload.trim().toByteArray()).take(24)
+
         private const val PLACEHOLDER_ID = "00000000-0000-0000-0000-000000000000"
 
         /** Room a photo message needs besides its caption (address, key, hash, size, preview). */
         private const val PHOTO_OVERHEAD = 1_900
+
+        /** The most photos that can go together as one stack. */
+        const val MAX_STACK = 20
 
         /** The free relay takes files up to 15 MB; this leaves room for the encryption overhead. */
         const val MAX_MEDIA_BYTES = 14_500_000

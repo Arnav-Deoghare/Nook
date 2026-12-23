@@ -11,7 +11,7 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 @Database(
     entities = [IdentityEntity::class, PeerEntity::class, MessageEntity::class, OutboxEntity::class],
-    version = 4,
+    version = 6,
     exportSchema = false,
 )
 abstract class NookDatabase : RoomDatabase() {
@@ -23,7 +23,7 @@ abstract class NookDatabase : RoomDatabase() {
     companion object {
         const val NAME = "nook.db"
         /** Must match the version in @Database above. Backups from a higher version are refused. */
-        const val VERSION = 4
+        const val VERSION = 6
 
         /** Version 3 adds photos. Existing chats and pairing are kept. */
         private val MIGRATION_2_3 = object : Migration(2, 3) {
@@ -65,13 +65,28 @@ abstract class NookDatabase : RoomDatabase() {
             }
         }
 
+        /** Version 5 adds photo stacks. */
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN stackId TEXT")
+                db.execSQL("ALTER TABLE messages ADD COLUMN stackIndex INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** Version 6 keeps envelopes the laptop relay took until the other phone confirms them. */
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE outbox ADD COLUMN laptopAt INTEGER")
+            }
+        }
+
         /** Opens the database encrypted with SQLCipher (AES-256), using the Keystore-protected passphrase. */
         fun open(context: Context): NookDatabase {
             System.loadLibrary("sqlcipher")
             val passphrase = KeyVault.databasePassphrase(context)
             return Room.databaseBuilder(context, NookDatabase::class.java, NAME)
                 .openHelperFactory(SupportOpenHelperFactory(passphrase))
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 // Version 1 was a test build only. Every later change comes with a real Migration.
                 .fallbackToDestructiveMigrationFrom(1)
                 .build()

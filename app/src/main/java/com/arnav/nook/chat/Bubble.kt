@@ -158,6 +158,8 @@ fun Bubble(
     reactionBar: (@Composable () -> Unit)? = null,
     /** 0 rounded, 1 tailed (see Settings › Appearance). */
     style: Int = 0,
+    /** Every photo of the stack [m] stands for; empty for an ordinary message. */
+    stack: List<MessageEntity> = emptyList(),
 ) {
     val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
@@ -173,9 +175,10 @@ fun Bubble(
     val emoji = remember(m.body) { Format.emojiOnly(m.body) }
     // An Instagram reel or post link shows as a card instead of a bubble.
     // A reel sent with its preview picture arrives as a photo with the link as its caption.
-    val reel = remember(m.body, m.deleted, m.kind, m.viewOnce) {
+    val stacked = stack.size > 1
+    val reel = remember(m.body, m.deleted, m.kind, m.viewOnce, stacked) {
         val reelPhoto = m.kind == MessageEntity.KIND_PHOTO && !m.viewOnce && !m.isKeyboardImage
-        if (m.deleted || (m.hasMedia && !reelPhoto)) null else InstagramLink.find(m.body)
+        if (m.deleted || stacked || (m.hasMedia && !reelPhoto)) null else InstagramLink.find(m.body)
     }
     // Ordinary photos and videos sit edge to edge, Instagram-style: no bubble around them, and any
     // caption gets its own bubble below. View-once ones keep their bubble.
@@ -359,12 +362,25 @@ fun Bubble(
                     } else {
                         if (m.hasMedia && reel == null) {
                             Box {
-                                MediaContent(
-                                    m = m,
-                                    fg = fg,
-                                    onOpen = { actions.onOpenMedia(m) },
-                                    onRetry = { actions.onRetryMedia(m) },
-                                )
+                                if (stacked) {
+                                    StackContent(
+                                        photos = stack,
+                                        fg = fg,
+                                        onOpen = { actions.onOpenMedia(it) },
+                                        onRetry = { failed -> failed.forEach(actions.onRetryMedia) },
+                                        onLongPress = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            actions.onToggleSelect(m)
+                                        },
+                                    )
+                                } else {
+                                    MediaContent(
+                                        m = m,
+                                        fg = fg,
+                                        onOpen = { actions.onOpenMedia(m) },
+                                        onRetry = { actions.onRetryMedia(m) },
+                                    )
+                                }
                                 // While selecting, a tap on the media selects instead of opening it.
                                 if (selectionMode) {
                                     Box(

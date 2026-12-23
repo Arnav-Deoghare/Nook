@@ -181,7 +181,7 @@ object Notifications {
      * previews are on, or null when they're off, in which case it only says "New message".
      * Reply and Mark as read work without opening Nook. It makes no sound while muted or in quiet hours.
      */
-    fun message(context: Context, peerName: String, lines: List<Pair<String, Long>>?, unread: Int) {
+    fun message(context: Context, peerName: String, lines: List<Pair<String, Long>>?, unread: Int, silent: Boolean = false) {
         val settings = context.appContainer.settings
         if (settings.hideUntil.value > System.currentTimeMillis()) return
         val channel = messageChannelId(settings)
@@ -206,7 +206,7 @@ object Notifications {
             .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
-            .setSilent(settings.isQuietNow())
+            .setSilent(silent || settings.isQuietNow())
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

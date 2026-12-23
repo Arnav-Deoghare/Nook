@@ -8,6 +8,7 @@ import androidx.room.withTransaction
 import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.crypto.KeyVault
 import com.arnav.nook.data.ChatRepository
+import com.arnav.nook.data.LaptopRelay
 import com.arnav.nook.data.PhotoStore
 import com.arnav.nook.data.StickerStore
 import com.arnav.nook.data.VideoPrep
@@ -15,6 +16,7 @@ import com.arnav.nook.data.VoicePlayer
 import com.arnav.nook.data.VoiceRecorder
 import com.arnav.nook.data.SettingsStore
 import com.arnav.nook.data.db.NookDatabase
+import com.arnav.nook.data.db.OutboxEntity
 import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.NtfyClient
 import com.arnav.nook.crypto.MediaCrypto
@@ -28,7 +30,8 @@ import com.arnav.nook.transport.RelayService
 import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.data.Received
 import com.arnav.nook.data.db.hasMedia
-import com.arnav.nook.data.db.notificationText
+import com.arnav.nook.data.db.groupId
+import com.arnav.nook.data.db.groupNotificationText
 import com.arnav.nook.transport.ScheduleReceiver
 import com.arnav.nook.transport.Updater
 import kotlinx.coroutines.CoroutineScope
@@ -37,8 +40,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -62,7 +68,10 @@ class NookApplication : Application() {
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
             androidx.lifecycle.LifecycleEventObserver { _, event ->
                 when (event) {
-                    androidx.lifecycle.Lifecycle.Event.ON_START -> container.direct.setAppOpen(true)
+                    androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        container.direct.setAppOpen(true)
+                        container.laptopWake.trySend(Unit)
+                    }
                     androidx.lifecycle.Lifecycle.Event.ON_STOP -> container.direct.setAppOpen(false)
                     else -> Unit
                 }
@@ -75,6 +84,16 @@ enum class Connection { OFFLINE, CONNECTING, CONNECTED }
 
 /** ntfy.sh refuses attachments larger than this (encrypted size). */
 private const val RELAY_FILE_LIMIT = 15_000_000
+
+/** After hearing from the other phone through the laptop, it counts as reachable there this long. */
+private const val LAPTOP_FRESH_MS = 60_000L
+
+/** How long the other phone gets to answer an "are you there?" through the laptop. */
+private const val LAPTOP_PING_MS = 4_000L
+
+/** How long to leave the laptop out of sending after it failed, or after the other phone didn't confirm. */
+private const val LAPTOP_FAILED_MS = 30_000L
+private const val LAPTOP_UNHEARD_MS = 300_000L
 
 /** Holds the shared database, repositories and relay. Reach it from anywhere with context.appContainer. */
 class AppContainer(private val app: Application) {
@@ -94,10 +113,10 @@ class AppContainer(private val app: Application) {
 
     /** The direct phone-to-phone link, used instead of the relay while it is open. */
     val direct = DirectLink(app, appScope, object : DirectLink.Signals {
-        override fun relayConnected() = connection.value == Connection.CONNECTED
+        override fun relayConnected() = online
         override suspend fun sendSignal(json: JSONObject): Boolean {
             val env = chat.signalEnvelope(json) ?: return false
-            return relay.publish(env.topic, env.payload) is NtfyClient.PublishResult.Ok
+            return publishNow(env)
         }
         override suspend fun onEnvelope(payload: String) = onReceived(chat.receive(null, payload))
         override fun onFileStored() = kickMedia()
@@ -110,8 +129,29 @@ class AppContainer(private val app: Application) {
     /** True while a backup is being written, so Settings can show it. */
     val backupRunning = MutableStateFlow(false)
 
-    /** State of the receiving connection, updated by [RelayService]. */
-    val connection = MutableStateFlow(Connection.OFFLINE)
+    /** State of the main relay's receiving connection, updated by [RelayService]. */
+    val publicConnection = MutableStateFlow(Connection.OFFLINE)
+
+    /** True while this phone is connected to the laptop relay. */
+    val laptopConnected = MutableStateFlow(false)
+
+    /** Connected to either relay, or else how the main one is doing. */
+    val connection: StateFlow<Connection> = combine(publicConnection, laptopConnected) { main, laptop ->
+        if (laptop) Connection.CONNECTED else main
+    }.stateIn(appScope, SharingStarted.Eagerly, Connection.OFFLINE)
+
+    /** The same as [connection] being CONNECTED, but true from the very moment a relay connects. */
+    private val online: Boolean get() = laptopConnected.value || publicConnection.value == Connection.CONNECTED
+
+    /** Makes the laptop connection retry at once instead of waiting out its pause. */
+    val laptopWake = Channel<Unit>(Channel.CONFLATED)
+
+    /** Skip the laptop for sending until then: it failed, or the other phone didn't confirm in time. */
+    @Volatile private var laptopPausedUntil = 0L
+
+    /** When something last came from the other phone through the laptop, so it's surely listening there. */
+    private val laptopHeardAt = MutableStateFlow(0L)
+    private val laptopReceipts = Channel<String>(Channel.UNLIMITED)
 
     /** Last reason the outbox could not post, or null when everything went through. */
     val sendProblem = MutableStateFlow<String?>(null)
@@ -162,6 +202,7 @@ class AppContainer(private val app: Application) {
         }
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
+        appScope.launch { runLaptopReceipts() }
         // Copies of the same photo or video share one file; this folds together ones saved before that.
         appScope.launch {
             ready.first { it }
@@ -222,6 +263,33 @@ class AppContainer(private val app: Application) {
     }
 
     /**
+     * Encrypts [file] with a fresh key and puts it on the relay. Gives its (url, key, hash), or null
+     * if the relay won't take it; calls [retryLater] if it might later.
+     */
+    private suspend inline fun uploadPhoto(file: File, retryLater: () -> Nothing): Triple<String, ByteArray, String>? {
+        val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val sealed = MediaCrypto.seal(key, withContext(Dispatchers.IO) { file.readBytes() })
+        return when (val r = upload(sealed)) {
+            is NtfyClient.UploadResult.Ok -> Triple(r.url, key, MediaCrypto.digest(sealed))
+            is NtfyClient.UploadResult.RetryLater -> retryLater()
+            is NtfyClient.UploadResult.Failed -> null
+        }
+    }
+
+    /** Fetches and decrypts a photo the other phone put on the relay, trying up to 5 times. */
+    private suspend fun downloadPhoto(url: String, key: ByteArray, hash: String?): ByteArray? {
+        repeat(5) { attempt ->
+            when (val r = relay.download(url)) {
+                is NtfyClient.DownloadResult.Ok ->
+                    return if (hash.isNullOrBlank() || MediaCrypto.digest(r.bytes) == hash) MediaCrypto.open(key, r.bytes) else null
+                is NtfyClient.DownloadResult.Gone -> return null
+                is NtfyClient.DownloadResult.RetryLater -> delay(minOf(r.seconds * 1000L, 60_000L) * (attempt + 1))
+            }
+        }
+        return null
+    }
+
+    /**
      * Sends your Instagram username and profile photo to the other phone. The photo is encrypted
      * with a fresh key and put on the relay like any photo; the key travels in the encrypted message.
      * Returns false to try again later.
@@ -231,13 +299,7 @@ class AppContainer(private val app: Application) {
         val file = photos.myPhotoPath
         var photo: Triple<String, ByteArray, String>? = null
         if (file.exists()) {
-            val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            val sealed = MediaCrypto.seal(key, withContext(Dispatchers.IO) { file.readBytes() })
-            when (val r = relay.uploadAttachment(sealed)) {
-                is NtfyClient.UploadResult.Ok -> photo = Triple(r.url, key, MediaCrypto.digest(sealed))
-                is NtfyClient.UploadResult.RetryLater -> return false
-                is NtfyClient.UploadResult.Failed -> photo = null
-            }
+            photo = uploadPhoto(file) { return false }
         }
         chat.sendProfile(settings.myInstagram.value, photo)
         kickOutbox()
@@ -253,21 +315,8 @@ class AppContainer(private val app: Application) {
             if (url == null || key == null) {
                 photos.peerPhotoPath.delete()
             } else {
-                repeat(5) { attempt ->
-                    when (val r = relay.download(url)) {
-                        is NtfyClient.DownloadResult.Ok -> {
-                            val plain = if (p.photoHash.isNullOrBlank() || MediaCrypto.digest(r.bytes) == p.photoHash) {
-                                MediaCrypto.open(key, r.bytes)
-                            } else null
-                            if (plain != null) photos.savePeerPhoto(plain)
-                            return@repeat
-                        }
-                        is NtfyClient.DownloadResult.Gone -> return@repeat
-                        is NtfyClient.DownloadResult.RetryLater -> delay(minOf(r.seconds * 1000L, 60_000L) * (attempt + 1))
-                    }
-                }
+                downloadPhoto(url, key, p.photoHash)?.let { photos.savePeerPhoto(it) }
             }
-            settings.bumpProfileVersion()
             loadProfilePhotos()
             // Their new photo also goes on the chat shortcut, so the share sheet shows it.
             chat.currentPeer()?.let { Notifications.publishShortcut(app, it.name) }
@@ -295,13 +344,7 @@ class AppContainer(private val app: Application) {
         var photo: Triple<String, ByteArray, String>? = null
         val file = photos.wallpaperPath
         if (wallpaper == SettingsStore.WALLPAPER_PHOTO && file.exists()) {
-            val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            val sealed = MediaCrypto.seal(key, withContext(Dispatchers.IO) { file.readBytes() })
-            when (val r = relay.uploadAttachment(sealed)) {
-                is NtfyClient.UploadResult.Ok -> photo = Triple(r.url, key, MediaCrypto.digest(sealed))
-                is NtfyClient.UploadResult.RetryLater -> return false
-                is NtfyClient.UploadResult.Failed -> photo = null
-            }
+            photo = uploadPhoto(file) { return false }
         }
         // Without its photo, a photo wallpaper can't be shared: they keep the wallpaper they have.
         val sentWallpaper = if (wallpaper == SettingsStore.WALLPAPER_PHOTO && photo == null) -1 else wallpaper
@@ -331,22 +374,11 @@ class AppContainer(private val app: Application) {
                 val url = t.photoUrl
                 val key = t.photoKey
                 appScope.launch {
-                    repeat(5) { attempt ->
-                        when (val r = relay.download(url)) {
-                            is NtfyClient.DownloadResult.Ok -> {
-                                val plain = if (t.photoHash.isNullOrBlank() || MediaCrypto.digest(r.bytes) == t.photoHash) {
-                                    MediaCrypto.open(key, r.bytes)
-                                } else null
-                                // A newer change may have come in while this downloaded.
-                                if (plain != null && settings.themeAt.value == t.at && photos.saveSharedWallpaper(plain)) {
-                                    settings.setWallpaper(SettingsStore.WALLPAPER_PHOTO)
-                                    loadWallpaperPhoto()
-                                }
-                                return@launch
-                            }
-                            is NtfyClient.DownloadResult.Gone -> return@launch
-                            is NtfyClient.DownloadResult.RetryLater -> delay(minOf(r.seconds * 1000L, 60_000L) * (attempt + 1))
-                        }
+                    val plain = downloadPhoto(url, key, t.photoHash)
+                    // A newer change may have come in while this downloaded.
+                    if (plain != null && settings.themeAt.value == t.at && photos.saveSharedWallpaper(plain)) {
+                        settings.setWallpaper(SettingsStore.WALLPAPER_PHOTO)
+                        loadWallpaperPhoto()
                     }
                 }
             }
@@ -378,14 +410,14 @@ class AppContainer(private val app: Application) {
     /** Called while the user types. At most one signal every 8 seconds, and only if enabled. */
     fun onTyping() {
         if (!settings.typingIndicator.value) return
-        if (connection.value != Connection.CONNECTED && !direct.isUp) return
+        if (!online && !direct.isUp) return
         val now = System.currentTimeMillis()
         if (now - lastTypingSent < 8_000L) return
         lastTypingSent = now
         appScope.launch {
             try {
                 val env = chat.typingEnvelope() ?: return@launch
-                if (!direct.sendQuick(env.payload)) relay.publish(env.topic, env.payload)
+                if (!direct.sendQuick(env.payload)) publishNow(env)
             } catch (_: Exception) {
             }
         }
@@ -399,35 +431,194 @@ class AppContainer(private val app: Application) {
         }
         r.profile?.let { onPeerProfile(it) }
         r.theme?.let { onPeerTheme(it) }
+        r.laptop?.let { onPeerLaptop(it) }
         r.signal?.let { s -> appScope.launch { direct.onSignal(s) } }
         r.message?.let { m ->
             if (m.hasMedia) kickMedia()
-            onNewMessage()
+            onNewMessage(m.stackId)
         }
     }
 
-    private suspend fun onNewMessage() {
+    private suspend fun onNewMessage(stackId: String?) {
         if (chatVisible.value) {
             if (chat.markRead(settings.readReceipts.value)) kickOutbox()
             return
         }
         val peer = chat.currentPeer() ?: return
         val unread = try { chat.unreadMessages() } catch (e: Exception) { emptyList() }
+        // A stack of photos is one line and one count, and only its first photo makes a sound.
+        val groups = unread.groupBy { it.groupId }.values
         Notifications.message(
             app,
             peerName = peer.name,
-            lines = if (settings.notificationPreview.value) unread.map { it.notificationText() to it.localAt } else null,
-            unread = unread.size.coerceAtLeast(1),
+            lines = if (settings.notificationPreview.value) groups.map { it.groupNotificationText() to it.first().localAt } else null,
+            unread = groups.size.coerceAtLeast(1),
+            silent = stackId != null && unread.count { it.stackId == stackId } > 1,
         )
     }
 
-    /** Posts queued envelopes in order, one at a time, waiting politely when the relay pushes back. */
+    // ---------------------------------------------------------------- laptop relay
+
+    /** The laptop relay if messages can go there now: connected, and the other phone listens there too. */
+    private suspend fun laptopForSending(): NtfyClient.Server? {
+        if (!laptopConnected.value || System.currentTimeMillis() < laptopPausedUntil) return null
+        val peer = chat.currentPeer() ?: return null
+        if (settings.laptopConfirmed.value != settings.laptopKey(peer.pairedAt)) return null
+        return relay.laptop()
+    }
+
+    private fun pauseLaptop(ms: Long) {
+        laptopPausedUntil = System.currentTimeMillis() + ms
+    }
+
+    /**
+     * The laptop relay if the other phone is reachable there right now, asking it when that isn't
+     * known. For things that aren't sent again when nobody confirms them: files and quick signals.
+     */
+    private suspend fun laptopIfHeard(): NtfyClient.Server? {
+        val server = laptopForSending() ?: return null
+        val asked = System.currentTimeMillis()
+        if (asked - laptopHeardAt.value < LAPTOP_FRESH_MS) return server
+        val ping = chat.pingEnvelope() ?: return null
+        if (relay.publish(ping.topic, ping.payload, server) !is NtfyClient.PublishResult.Ok) {
+            pauseLaptop(LAPTOP_FAILED_MS)
+            return null
+        }
+        if (withTimeoutOrNull(LAPTOP_PING_MS) { laptopHeardAt.first { it >= asked } } != null) return server
+        // Nobody there. Hearing from them again ends this early.
+        pauseLaptop(LAPTOP_FAILED_MS)
+        kickOutbox()
+        return null
+    }
+
+    /** Posts something that is never queued: through the laptop if they're there, else the main relay. */
+    private suspend fun publishNow(env: OutboxEntity): Boolean {
+        val laptop = laptopIfHeard()
+        if (laptop != null && relay.publish(env.topic, env.payload, laptop) is NtfyClient.PublishResult.Ok) return true
+        return relay.publish(env.topic, env.payload) is NtfyClient.PublishResult.Ok
+    }
+
+    /** Puts an encrypted file on the laptop if they can fetch it there, else on the main relay. */
+    private suspend fun upload(sealed: ByteArray): NtfyClient.UploadResult {
+        val laptop = laptopIfHeard()
+        if (laptop != null) {
+            val r = relay.uploadAttachment(sealed, laptop)
+            if (r is NtfyClient.UploadResult.Ok && r.url.startsWith(laptop.url + "/")) return r
+        }
+        return relay.uploadAttachment(sealed)
+    }
+
+    /** The laptop connection opened; [key] is the setup it belongs to. Tells the other phone once. */
+    fun laptopOpened(key: String) {
+        laptopPausedUntil = 0L
+        laptopConnected.value = true
+        appScope.launch {
+            if (settings.laptopTold != key && chat.sendLaptop(settings.laptop.value)) settings.laptopTold = key
+            kickOutbox()
+        }
+        kickMedia()
+        direct.relayReady()
+    }
+
+    fun laptopClosed() {
+        if (!laptopConnected.value) return
+        laptopConnected.value = false
+        // Anything unconfirmed on the laptop goes out through the main relay now.
+        kickOutbox()
+    }
+
+    /**
+     * Acts on one envelope that came through the laptop, and lets the other phone know it arrived.
+     * [sentAt] is when the laptop got it (epoch millis): stored messages that arrive after a reconnect
+     * don't mean the other phone is there now.
+     */
+    suspend fun onLaptopReceived(r: Received, payload: String, sentAt: Long) {
+        if (r.genuine) {
+            if (kotlin.math.abs(System.currentTimeMillis() - sentAt) < LAPTOP_FRESH_MS) {
+                laptopHeardAt.value = System.currentTimeMillis()
+                laptopPausedUntil = 0L
+            }
+            if (r.wantsReceipt) laptopReceipts.trySend(ChatRepository.envelopeId(payload))
+        }
+        onReceived(r)
+        kickOutbox()
+    }
+
+    /** Sends receipts for what came through the laptop, a moment later so a burst needs only one. */
+    private suspend fun runLaptopReceipts() {
+        while (true) {
+            val ids = mutableListOf(laptopReceipts.receive())
+            delay(700L)
+            while (ids.size < 40) ids += laptopReceipts.tryReceive().getOrNull() ?: break
+            try {
+                val server = relay.laptop() ?: continue
+                val env = chat.receiptEnvelope(ids) ?: continue
+                // If this is lost they send the message again, and the copy is dropped here.
+                relay.publish(env.topic, env.payload, server)
+            } catch (e: Exception) {
+                Log.w("NookLaptop", "Receipt failed: ${e.message}")
+            }
+        }
+    }
+
+    /** You changed the laptop relay in the hidden settings. A blank [url] turns it off on both phones. */
+    fun setLaptop(url: String, token: String) {
+        val clean = url.trim().trimEnd('/')
+        val at = maxOf(System.currentTimeMillis(), settings.laptop.value.at + 1)
+        settings.setLaptop(LaptopRelay(clean, if (clean.isBlank()) "" else token.trim(), at))
+        // A new address is shared once this phone has reached it (see laptopOpened).
+        if (clean.isBlank()) appScope.launch {
+            chat.sendLaptop(settings.laptop.value)
+            kickOutbox()
+        }
+    }
+
+    /** Their phone told us about the laptop relay: use the same one, unless this phone set it later. */
+    private suspend fun onPeerLaptop(theirs: LaptopRelay) {
+        val mine = settings.laptop.value
+        if (theirs.at < mine.at) return
+        val peer = chat.currentPeer() ?: return
+        if (theirs.at > mine.at) {
+            settings.setLaptop(theirs)
+            if (theirs.url != mine.url) {
+                chat.addNotice(peer.name + if (theirs.isSet) " set up a private relay for this chat" else " turned off the private relay")
+            }
+        }
+        if (theirs.isSet) settings.setLaptopConfirmed(settings.laptopKey(peer.pairedAt))
+        kickOutbox()
+    }
+
+    // ---------------------------------------------------------------- sending and media
+
+    /**
+     * Posts queued envelopes in order, one at a time: over the direct link if it's open, else through
+     * the laptop, else the main relay, waiting politely when that pushes back. What the laptop takes
+     * stays queued until the other phone confirms it, and goes through the main relay if it doesn't.
+     */
     private suspend fun runOutbox() {
         while (true) {
-            val item = try { chat.nextOutgoing() } catch (e: Exception) { null }
+            val laptop = try { if (direct.isUp) null else laptopForSending() } catch (e: Exception) { null }
+            val item = try { chat.nextOutgoing(viaLaptop = laptop != null) } catch (e: Exception) { null }
             if (item == null) {
                 sendProblem.value = null
-                withTimeoutOrNull(60_000L) { outboxKick.receive() }
+                val held = try { chat.oldestHeldAt() } catch (e: Exception) { null }
+                val wait = if (held == null) 60_000L else held + ChatRepository.HELD_MS - System.currentTimeMillis()
+                withTimeoutOrNull(wait.coerceIn(500L, 60_000L)) { outboxKick.receive() }
+                continue
+            }
+            if (laptop != null) {
+                if (item.laptopAt == null) {
+                    if (relay.publish(item.topic, item.payload, laptop) is NtfyClient.PublishResult.Ok) {
+                        chat.markHeld(item)
+                        sendProblem.value = null
+                        continue
+                    }
+                    pauseLaptop(LAPTOP_FAILED_MS)
+                } else {
+                    // Not confirmed in time: they can't reach the laptop now, so don't make others wait too.
+                    pauseLaptop(LAPTOP_UNHEARD_MS)
+                }
+                // Start over without the laptop, so older unconfirmed envelopes go first.
                 continue
             }
             // Straight to the other phone when the direct link is open; the relay otherwise.
@@ -457,10 +648,10 @@ class AppContainer(private val app: Application) {
         while (true) {
             var wait = 60_000L
             try {
-                if (settings.profileDirty.value && connection.value == Connection.CONNECTED) {
+                if (settings.profileDirty.value && online) {
                     if (syncProfile()) settings.setProfileDirty(false) else wait = 30_000L
                 }
-                if (settings.themeDirty.value && connection.value == Connection.CONNECTED) {
+                if (settings.themeDirty.value && online) {
                     val at = settings.themeAt.value
                     if (syncTheme()) {
                         // Changed again while sending? Then it stays marked and goes next round.
@@ -489,7 +680,7 @@ class AppContainer(private val app: Application) {
                         chat.failUpload(m.id, "Too big without a direct connection. Retry with the chat open on both phones.")
                         continue@uploads
                     }
-                    when (val r = relay.uploadAttachment(sealed)) {
+                    when (val r = upload(sealed)) {
                         is NtfyClient.UploadResult.Ok -> {
                             chat.completeUpload(m.id, r.url)
                             kickOutbox()
@@ -519,6 +710,8 @@ class AppContainer(private val app: Application) {
                         is NtfyClient.DownloadResult.Gone -> chat.markGone(m.id)
                         is NtfyClient.DownloadResult.RetryLater -> {
                             wait = minOf(wait, r.seconds * 1000)
+                            // The laptop being off mustn't hold up photos that are somewhere else.
+                            if (relay.laptop()?.let { url.startsWith(it.url + "/") } == true) continue@downloads
                             break@downloads
                         }
                     }

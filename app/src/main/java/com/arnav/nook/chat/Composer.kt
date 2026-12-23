@@ -27,7 +27,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.style.TextAlign
 import com.arnav.nook.appContainer
@@ -75,7 +77,6 @@ import androidx.compose.foundation.content.hasMediaType
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -362,8 +363,8 @@ fun Composer(
 
 /**
  * The sticker panel, in the keyboard's place: every sticker and GIF either of you has sent, plus
- * imported ones, on two tabs at the bottom (tap to send, hold to remove or select; the message in
- * the chat stays). The search button looks them up on KLIPY.
+ * imported ones, on two tabs at the bottom (tap to send, hold to select; removing one leaves the message
+ * in the chat). The search button looks them up on KLIPY.
  */
 @Composable
 private fun StickerPanel(
@@ -389,34 +390,37 @@ private fun StickerPanel(
     BackHandler(enabled = searching) { closeSearch() }
     BackHandler(enabled = selection != null) { selection = null }
 
-    Column(
-        Modifier
-            .fillMaxWidth()
-            // Shorter while searching, when the keyboard is up as well.
-            .height(if (searching) 300.dp else 340.dp),
-    ) {
-        if (searching) {
-            KlipySearch(gifs, onClose = { closeSearch() }, onSend = onSendFound, onSearchFocus = onSearchFocus)
-        } else {
-            val picked = selection
-            if (picked != null) {
-                SelectionBar(picked.size, onCancel = { selection = null }, onRemove = { confirmRemove = true })
+    // The Surface gives icons and text the theme's colour; without one they are black.
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                // Shorter while searching, when the keyboard is up as well.
+                .height(if (searching) 300.dp else 340.dp),
+        ) {
+            if (searching) {
+                KlipySearch(gifs, onClose = { closeSearch() }, onSend = onSendFound, onSearchFocus = onSearchFocus)
             } else {
-                PanelBar(gifs, onSearch = { searching = true }, onSelect = { selection = emptySet() })
-            }
-            Box(Modifier.weight(1f)) {
-                sections?.let { all ->
-                    if (if (gifs) all.gifs.isEmpty() else all.noStickers) {
-                        PanelNote(if (gifs) "GIFs you or they send show up here" else "Stickers you or they send show up here")
-                    } else {
-                        StickerGrid(all, gifs, picked, onSend, onSelection = { selection = it })
+                val picked = selection
+                if (picked != null) {
+                    SelectionBar(picked.size, onCancel = { selection = null }, onRemove = { confirmRemove = true })
+                } else {
+                    PanelBar(gifs, onSearch = { searching = true }, onSelect = { selection = emptySet() })
+                }
+                Box(Modifier.weight(1f)) {
+                    sections?.let { all ->
+                        if (if (gifs) all.gifs.isEmpty() else all.noStickers) {
+                            PanelNote(if (gifs) "GIFs you or they send show up here" else "Stickers you or they send show up here")
+                        } else {
+                            StickerGrid(all, gifs, picked, onSend, onSelection = { selection = it })
+                        }
                     }
                 }
             }
-        }
-        TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
-            Tab(selected = !gifs, onClick = { tab = 0; selection = null }, text = { Text("Stickers") })
-            Tab(selected = gifs, onClick = { tab = 1; selection = null }, text = { Text("GIFs") })
+            TabRow(selectedTabIndex = tab, containerColor = MaterialTheme.colorScheme.background) {
+                Tab(selected = !gifs, onClick = { tab = 0; selection = null }, text = { Text("Stickers") })
+                Tab(selected = gifs, onClick = { tab = 1; selection = null }, text = { Text("GIFs") })
+            }
         }
     }
 
@@ -701,9 +705,8 @@ private fun StickerCell(
     onSelect: () -> Unit,
 ) {
     val stickers = LocalContext.current.appContainer.stickers
-    val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
     val bitmap by produceState<Bitmap?>(null, s.name) { value = stickers.preview(s) }
-    var menu by remember { mutableStateOf(false) }
     Box(
         Modifier
             .aspectRatio(1f)
@@ -711,9 +714,12 @@ private fun StickerCell(
             .clip(RoundedCornerShape(10.dp))
             .combinedClickable(
                 onClickLabel = if (selected == null) "Send" else "Select",
-                onLongClickLabel = "Remove or select",
+                onLongClickLabel = "Select",
                 onClick = onClick,
-                onLongClick = { if (selected == null) menu = true else onClick() },
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (selected == null) onSelect() else onClick()
+                },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -737,21 +743,6 @@ private fun StickerCell(
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.primary)
                     .padding(2.dp),
-            )
-        }
-        NookMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(
-                text = { Text("Remove") },
-                leadingIcon = { Icon(Icons.Filled.Delete, null) },
-                onClick = {
-                    menu = false
-                    scope.launch { stickers.remove(setOf(s.name)) }
-                },
-            )
-            DropdownMenuItem(
-                text = { Text("Select") },
-                leadingIcon = { Icon(Icons.Filled.Check, null) },
-                onClick = { menu = false; onSelect() },
             )
         }
     }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -22,7 +23,6 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -299,6 +299,20 @@ private fun RestoreDialog(busy: Boolean, error: String?, onCancel: () -> Unit, o
     )
 }
 
+/** The page every pairing step sits on. [scroll] is added inside the safe area, before the margin. */
+@Composable
+private fun StepColumn(scroll: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .then(scroll)
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        content = content,
+    )
+}
+
 @Composable
 private fun StartStep(
     onInvite: () -> Unit,
@@ -307,14 +321,7 @@ private fun StartStep(
     onRestore: () -> Unit,
     onCancel: (() -> Unit)?,
 ) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn(Modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(72.dp))
         Text("Nook", style = MaterialTheme.typography.displayMedium, color = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(8.dp))
@@ -369,14 +376,7 @@ private fun HostStep(onPeer: (ByteArray) -> Unit, onCancel: () -> Unit) {
     }
     val left = ((InviteSession.HOST_TIMEOUT_MS - (now - startedAt)) / 1000).coerceAtLeast(0)
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn(Modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(48.dp))
         Text("Your invite code", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(24.dp))
@@ -459,14 +459,7 @@ private fun JoinStep(onPeer: (ByteArray) -> Unit, onCancel: () -> Unit, outerErr
         }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn(Modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(48.dp))
         Text("Enter their code", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
@@ -521,14 +514,7 @@ private fun ShowCode(
     onCopy: () -> Unit,
     onPaste: () -> Unit,
 ) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn(Modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(24.dp))
         Text("Pair with a QR code", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(24.dp))
@@ -564,13 +550,7 @@ private fun ScanStep(onCode: (String) -> Unit, onCancel: () -> Unit) {
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
     LaunchedEffect(Unit) { if (!granted) launcher.launch(Manifest.permission.CAMERA) }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn {
         Text("Scan their code", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(8.dp))
         Text(
@@ -618,14 +598,7 @@ private fun ConfirmStep(
     var showMine by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    StepColumn(Modifier.verticalScroll(rememberScrollState())) {
         Spacer(Modifier.height(16.dp))
         Text(if (viaInvite) "Connected" else "Check the safety code", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
@@ -720,13 +693,7 @@ fun IntroScreen(onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     val last = pager.currentPage == introPages.lastIndex
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
+        StepColumn {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 androidx.compose.animation.AnimatedVisibility(!last) {
                     TextButton(onClick = onDone) { Text("Skip") }

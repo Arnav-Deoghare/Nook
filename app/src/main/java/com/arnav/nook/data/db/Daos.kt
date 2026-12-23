@@ -75,9 +75,6 @@ interface MessageDao {
     @Update
     suspend fun update(message: MessageEntity)
 
-    @Query("UPDATE messages SET status = :status WHERE id = :id")
-    suspend fun setStatus(id: String, status: Int)
-
     @Query("UPDATE messages SET status = ${MessageEntity.SENT}, postedAt = :now WHERE id = :id AND status = ${MessageEntity.PENDING}")
     suspend fun markPosted(id: String, now: Long)
 
@@ -145,6 +142,19 @@ interface OutboxDao {
 
     @Query("SELECT * FROM outbox ORDER BY seq ASC LIMIT 1")
     suspend fun first(): OutboxEntity?
+
+    /** Like [first], but passes over envelopes the laptop took after [heldSince]: those can still be confirmed. */
+    @Query("SELECT * FROM outbox WHERE laptopAt IS NULL OR laptopAt <= :heldSince ORDER BY seq ASC LIMIT 1")
+    suspend fun firstNotHeld(heldSince: Long): OutboxEntity?
+
+    @Query("SELECT * FROM outbox WHERE laptopAt IS NOT NULL ORDER BY seq ASC")
+    suspend fun held(): List<OutboxEntity>
+
+    @Query("SELECT MIN(laptopAt) FROM outbox")
+    suspend fun oldestHeldAt(): Long?
+
+    @Query("UPDATE outbox SET laptopAt = :now WHERE seq = :seq")
+    suspend fun markHeld(seq: Long, now: Long)
 
     @Query("SELECT COUNT(*) FROM outbox")
     suspend fun count(): Int

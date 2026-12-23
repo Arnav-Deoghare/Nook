@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -54,6 +55,7 @@ class RelayService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 wake.trySend(Unit)
+                appContainer.laptopWake.trySend(Unit)
                 appContainer.kickOutbox()
                 appContainer.kickMedia()
             }
@@ -68,6 +70,17 @@ class RelayService : Service() {
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { restartLoop() }
+        }
+        // The laptop relay has a connection of its own, restarted when its address or the pairing changes.
+        scope.launch {
+            combine(settings.laptop, appContainer.chat.peer) { laptop, peer -> laptop to peer }
+                .distinctUntilChanged { a, b ->
+                    a.first === b.first && a.second?.pairedAt == b.second?.pairedAt &&
+                        a.second?.inboxTopic == b.second?.inboxTopic
+                }
+                .collectLatest { (laptop, peer) ->
+                    if (laptop.isSet && peer != null) laptopLoop(peer.inboxTopic, peer.pairedAt)
+                }
         }
         // Keep the persistent notification honest about the connection.
         scope.launch {
@@ -103,13 +116,13 @@ class RelayService : Service() {
                 stopSelf()
                 return
             }
-            container.connection.value = Connection.CONNECTING
+            container.publicConnection.value = Connection.CONNECTING
             try {
                 container.relay.stream(
                     topic = peer.inboxTopic,
                     since = peer.lastRelayId ?: "all",
                     onOpen = {
-                        container.connection.value = Connection.CONNECTED
+                        container.publicConnection.value = Connection.CONNECTED
                         container.kickOutbox()
                         container.kickMedia()
                         container.direct.relayReady()
@@ -124,15 +137,57 @@ class RelayService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "Relay connection dropped: ${e.message}")
             }
-            container.connection.value = Connection.OFFLINE
+            container.publicConnection.value = Connection.OFFLINE
             withTimeoutOrNull(backoff) { wake.receive() }
             backoff = (backoff * 2).coerceAtMost(60_000L)
         }
     }
 
+    /**
+     * Listens to the laptop relay beside the main one. It is often off, so this backs off further;
+     * [com.arnav.nook.AppContainer.laptopWake] tries at once when the network or the app comes back.
+     */
+    private suspend fun laptopLoop(topic: String, pairedAt: Long) {
+        val container = appContainer
+        val settings = container.settings
+        val key = settings.laptopKey(pairedAt)
+        var backoff = 5_000L
+        try {
+            while (true) {
+                val server = container.relay.laptop() ?: return
+                try {
+                    container.relay.stream(
+                        topic = topic,
+                        since = settings.laptopCursor(key) ?: "all",
+                        server = server,
+                        onOpen = {
+                            backoff = 5_000L
+                            container.laptopOpened(key)
+                        },
+                        onEvent = { event ->
+                            val received = container.chat.receive(null, event.message)
+                            settings.setLaptopCursor(key, event.id)
+                            container.onLaptopReceived(received, event.message, event.time * 1000)
+                        },
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Laptop connection dropped: ${e.message}")
+                }
+                container.laptopClosed()
+                withTimeoutOrNull(backoff) { container.laptopWake.receive() }
+                backoff = (backoff * 2).coerceAtMost(300_000L)
+            }
+        } finally {
+            container.laptopClosed()
+        }
+    }
+
     override fun onDestroy() {
         networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
-        appContainer.connection.value = Connection.OFFLINE
+        appContainer.publicConnection.value = Connection.OFFLINE
+        appContainer.laptopClosed()
         scope.cancel()
         super.onDestroy()
     }

@@ -105,6 +105,11 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        // Compresses the native libraries (WebRTC, SQLCipher) for a much smaller download. Android
+        // unpacks them when it installs Nook, so the installed app takes slightly more space.
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 

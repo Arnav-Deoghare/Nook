@@ -105,6 +105,12 @@ class MessageEntity(
     val seenAt: Long? = null,
     /** When I read their message. */
     val readAt: Long? = null,
+
+    // ---- Photo stacks (database version 5). ----
+    /** Shared by photos sent together; the chat shows them as one stack. Null for everything else. */
+    val stackId: String? = null,
+    /** Place in the stack, from 0. The first photo carries the caption and stands for the stack. */
+    @ColumnInfo(defaultValue = "0") val stackIndex: Int = 0,
 ) {
     fun copy(
         body: String = this.body,
@@ -132,6 +138,7 @@ class MessageEntity(
         isPhoto, viewOnce, opened, mediaState, mediaUrl, mediaKey, mediaHash, mediaFile,
         mediaWidth, mediaHeight, thumb, mediaError,
         mediaKind, mediaName, mediaMime, mediaSize, mediaDuration, waveform, postedAt, seenAt, readAt,
+        stackId, stackIndex,
     )
 
     companion object {
@@ -172,6 +179,11 @@ class OutboxEntity(
     val payload: String,
     /** Set when this envelope carries a chat message, so its tick can change to "sent". */
     val messageId: String?,
+    /**
+     * When the laptop relay took it (database version 6). It is kept until the other phone confirms
+     * it, and goes through the public relay if that doesn't happen. Null while still to be posted.
+     */
+    val laptopAt: Long? = null,
 )
 
 /** What kind of media a message carries (rows from before voice and video only had isPhoto). */
@@ -181,6 +193,9 @@ val MessageEntity.kind: Int
         isPhoto -> MessageEntity.KIND_PHOTO
         else -> MessageEntity.KIND_NONE
     }
+
+/** The same for every photo of a stack, and the message's own id for anything else. */
+val MessageEntity.groupId: String get() = stackId ?: id
 
 val MessageEntity.hasMedia: Boolean get() = kind != MessageEntity.KIND_NONE
 
@@ -201,6 +216,12 @@ fun MessageEntity.preview(): String {
 /** Notification line: "Sent a reel by @poster" for a shared reel or post, else [preview]. */
 fun MessageEntity.notificationText(): String =
     sharedLink()?.let { "Sent a " + it.label().replaceFirstChar { c -> c.lowercase() } } ?: preview()
+
+/** One notification line for photos that arrived as a stack, or the usual line for a single message. */
+fun List<MessageEntity>.groupNotificationText(): String {
+    val caption = firstNotNullOfOrNull { m -> m.body.takeIf { it.isNotBlank() } }
+    return if (size == 1) first().notificationText() else "📷 $size photos" + (caption?.let { " · $it" } ?: "")
+}
 
 /** The Instagram reel or post this message shares, sent as a photo of its preview or as plain text. */
 private fun MessageEntity.sharedLink(): InstagramLink? =

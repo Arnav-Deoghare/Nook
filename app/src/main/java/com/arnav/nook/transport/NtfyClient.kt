@@ -28,6 +28,9 @@ class NtfyClient(private val settings: SettingsStore) {
         class RetryLater(val seconds: Long, val reason: String) : PublishResult()
     }
 
+    /** Which ntfy server to use. [quick] gives up fast, for one that has a fallback behind it. */
+    class Server(val url: String, val token: String, val quick: Boolean = false)
+
     class Event(val id: String, val time: Long, val message: String)
 
     sealed class UploadResult {
@@ -64,24 +67,38 @@ class NtfyClient(private val settings: SettingsStore) {
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
+    // The laptop may well be off or asleep: find out quickly and let the public relay take over.
+    private val quickPublishClient = publishClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+    private val quickMediaClient = mediaClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .build()
+
     private val random = SecureRandom()
 
-    private fun Request.Builder.auth(): Request.Builder {
-        val token = settings.relayToken.value
-        if (token.isNotBlank()) header("Authorization", "Bearer $token")
+    /** The main relay: ntfy.sh unless changed in the hidden settings. */
+    private fun main() = Server(settings.relayUrl.value, settings.relayToken.value)
+
+    /** Your own relay, or null when none is set up. */
+    fun laptop(): Server? = settings.laptop.value.takeIf { it.isSet }?.let { Server(it.url, it.token, quick = true) }
+
+    private fun Request.Builder.auth(server: Server): Request.Builder {
+        if (server.token.isNotBlank()) header("Authorization", "Bearer ${server.token}")
         return this
     }
 
-    suspend fun publish(topic: String, body: String): PublishResult = withContext(Dispatchers.IO) {
+    suspend fun publish(topic: String, body: String, server: Server = main()): PublishResult = withContext(Dispatchers.IO) {
         val request = Request.Builder()
-            .url("${settings.relayUrl.value}/$topic")
+            .url("${server.url}/$topic")
             .header("Firebase", "no")
             .header("Cache", "yes")
-            .auth()
+            .auth(server)
             .post(body.toRequestBody())
             .build()
         try {
-            publishClient.newCall(request).execute().use { response ->
+            (if (server.quick) quickPublishClient else publishClient).newCall(request).execute().use { response ->
                 when {
                     response.isSuccessful -> PublishResult.Ok
                     response.code == 429 -> {
@@ -100,17 +117,17 @@ class NtfyClient(private val settings: SettingsStore) {
      * Uploads an already-encrypted file as an ntfy attachment on a throwaway topic and returns
      * its download address. The relay stores only ciphertext under a random name.
      */
-    suspend fun uploadAttachment(bytes: ByteArray): UploadResult = withContext(Dispatchers.IO) {
+    suspend fun uploadAttachment(bytes: ByteArray, server: Server = main()): UploadResult = withContext(Dispatchers.IO) {
         val topic = "nook_m_" + ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) }
         val request = Request.Builder()
-            .url("${settings.relayUrl.value}/$topic")
+            .url("${server.url}/$topic")
             .header("Firebase", "no")
             .header("Filename", "nook.bin")
-            .auth()
+            .auth(server)
             .put(bytes.toRequestBody("application/octet-stream".toMediaType()))
             .build()
         try {
-            mediaClient.newCall(request).execute().use { response ->
+            (if (server.quick) quickMediaClient else mediaClient).newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 when {
                     response.isSuccessful -> {
@@ -140,9 +157,11 @@ class NtfyClient(private val settings: SettingsStore) {
     suspend fun download(url: String): DownloadResult = withContext(Dispatchers.IO) {
         if (!url.startsWith("https://")) return@withContext DownloadResult.Gone
         val builder = Request.Builder().url(url).get()
-        if (url.startsWith(settings.relayUrl.value)) builder.auth()
+        // Each token goes only to the server it belongs to.
+        val server = listOfNotNull(laptop(), main()).firstOrNull { url.startsWith(it.url + "/") }
+        if (server != null) builder.auth(server)
         try {
-            mediaClient.newCall(builder.build()).execute().use { response ->
+            (if (server?.quick == true) quickMediaClient else mediaClient).newCall(builder.build()).execute().use { response ->
                 when {
                     response.isSuccessful -> {
                         val body = response.body ?: return@use DownloadResult.RetryLater(30)
@@ -165,11 +184,17 @@ class NtfyClient(private val settings: SettingsStore) {
      * Returns when the server closes the stream; throws IOException on network failure.
      * since = last handled event id, or "all" for everything the relay still holds (about 12 h).
      */
-    suspend fun stream(topic: String, since: String, onOpen: () -> Unit, onEvent: suspend (Event) -> Unit) =
+    suspend fun stream(
+        topic: String,
+        since: String,
+        server: Server = main(),
+        onOpen: () -> Unit,
+        onEvent: suspend (Event) -> Unit,
+    ) =
         withContext(Dispatchers.IO) {
             val request = Request.Builder()
-                .url("${settings.relayUrl.value}/$topic/json?since=$since")
-                .auth()
+                .url("${server.url}/$topic/json?since=$since")
+                .auth(server)
                 .get()
                 .build()
             val call = streamClient.newCall(request)
