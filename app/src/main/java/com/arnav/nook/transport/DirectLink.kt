@@ -129,6 +129,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         gaveUp = false
+                        failures = 0
                         wake.trySend(Unit)
                     }
                 }
@@ -211,7 +212,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         if (!conn.awaitSetLocal(offer)) return@withLock fail("Couldn't use offer")
         val sdp = conn.awaitGathered() ?: return@withLock fail("No addresses")
         val sent = signals.sendSignal(signal("o", id, sdp))
-        if (!sent) return@withLock fail("Couldn't send the offer")
+        if (!sent) return@withLock fail("Couldn't send the offer", counts = false)
         watchAttempt(id)
     }
 
@@ -238,7 +239,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
                 val answer = conn.awaitCreate(offer = false) ?: return@withLock fail("No answer")
                 if (!conn.awaitSetLocal(answer)) return@withLock fail("Couldn't use answer")
                 val local = conn.awaitGathered() ?: return@withLock fail("No addresses")
-                if (!signals.sendSignal(signal("a", id, local))) return@withLock fail("Couldn't send the answer")
+                if (!signals.sendSignal(signal("a", id, local))) return@withLock fail("Couldn't send the answer", counts = false)
                 watchAttempt(id)
             }
             "a" -> lock.withLock {
@@ -256,9 +257,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
             delay(CONNECT_TIMEOUT_MS)
             lock.withLock {
                 if (sessionId == id && _state.value == State.CONNECTING) {
-                    failures++
-                    if (failures >= MAX_TRIES) gaveUp = true
-                    fail("No direct route (try $failures)")
+                    fail("No direct route")
                 }
             }
         }
@@ -293,8 +292,13 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
             iceState = s
             when (s) {
-                PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED ->
-                    scope.launch { lock.withLock { if (_state.value != State.OFF) fail("Link lost ($s)") } }
+                PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> {
+                    // Null while teardown closes the old connection, which must not fail the next attempt.
+                    val conn = pc
+                    scope.launch {
+                        lock.withLock { if (conn != null && pc === conn && _state.value != State.OFF) fail("Link lost ($s)") }
+                    }
+                }
                 // Often a phone that went to sleep or changed network. WebRTC can take half a minute
                 // to call it failed; meanwhile messages would wait on a dead link, so give up sooner.
                 PeerConnection.IceConnectionState.DISCONNECTED -> {
@@ -335,6 +339,7 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
                     DataChannel.State.OPEN -> {
                         attempt?.cancel()
                         failures = 0
+                        gaveUp = false
                         lastTraffic = System.currentTimeMillis()
                         _state.value = State.DIRECT
                         Log.i(TAG, "Direct link open")
@@ -361,8 +366,13 @@ class DirectLink(private val app: Context, private val scope: CoroutineScope, pr
         })
     }
 
-    private fun fail(reason: String) {
-        Log.i(TAG, "Direct link off: $reason")
+    /** Ends the attempt or link. [counts] is false when the relay was the problem, not the route. */
+    private fun fail(reason: String, counts: Boolean = true) {
+        if (counts && _state.value == State.CONNECTING) {
+            failures++
+            if (failures >= MAX_TRIES) gaveUp = true
+        }
+        Log.i(TAG, "Direct link off: $reason (failed tries: $failures)")
         teardown()
     }
 

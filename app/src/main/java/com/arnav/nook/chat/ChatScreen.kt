@@ -401,15 +401,15 @@ fun ChatScreen(
     // ---------------------------------------------------------------- photos, video, files
     var cameraOpen by remember { mutableStateOf(false) }
     var photoSource by remember { mutableStateOf<PhotoSource?>(null) }
-    // The keyboard goes away whenever the camera, the gallery or the file picker opens.
+    // The keyboard goes away whenever a photo, the camera, the gallery or the file picker opens.
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val hideKeyboard = {
         keyboard?.hide()
         focusManager.clearFocus(force = true)
     }
-    LaunchedEffect(cameraOpen, photoSource) {
-        if (cameraOpen || photoSource != null) hideKeyboard()
+    LaunchedEffect(cameraOpen, photoSource, viewingId) {
+        if (cameraOpen || photoSource != null || viewingId != null) hideKeyboard()
     }
     // Two or more picked photos, waiting to be sent as one stack.
     var photoStack by remember { mutableStateOf(emptyList<Uri>()) }
@@ -613,13 +613,14 @@ fun ChatScreen(
                         )
                     )
                 } else {
+                    val viaLaptop = laptopConnected && laptopConfirmed == container.settings.laptopKey(peer.pairedAt)
                     ChatTopBar(
                         name = peer.name,
                         status = when {
                             showConnectionType -> when {
                                 directState == DirectLink.State.DIRECT -> "Direct"
-                                directState == DirectLink.State.CONNECTING -> "Relay · going direct…"
-                                laptopConnected && laptopConfirmed == container.settings.laptopKey(peer.pairedAt) -> "Laptop"
+                                directState == DirectLink.State.CONNECTING -> if (viaLaptop) "Laptop · going direct…" else "Relay · going direct…"
+                                viaLaptop -> "Laptop"
                                 connection == Connection.CONNECTED -> "Relay"
                                 else -> "Offline"
                             } + (sendProblem?.let { " · $it" } ?: "")
@@ -1020,6 +1021,7 @@ fun ChatScreen(
             val album = remember(messages, viewingStack) {
                 messages.filter {
                     (viewingStack == null || it.stackId == viewingStack) && !it.deleted && !it.viewOnce && it.mediaFile != null && !it.isKeyboardImage &&
+                        it.reelPicture == null &&
                         (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO)
                 }.let { list -> if (viewingStack == null) list else list.sortedBy { it.stackIndex } }
             }

@@ -15,7 +15,6 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,6 +22,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
@@ -198,8 +198,8 @@ private fun highlight(text: String, query: String?): AnnotatedString {
 }
 
 /**
- * Everything shared in the chat, opened by tapping their name at the top: photos and videos in a
- * grid, files, and links (Instagram reels and posts included). All of it is already on this phone.
+ * Everything shared in the chat, opened by tapping their name at the top: photos and videos,
+ * Instagram reels and posts, files, and links. All of it is already on this phone.
  */
 @Composable
 fun MediaFilesScreen(
@@ -221,7 +221,14 @@ fun MediaFilesScreen(
     }
 }
 
-/** Images, Reels (Instagram links), Docs and Links shared in the chat, each in its own tab. */
+/**
+ * The Instagram link when this photo is really a shared reel's or post's preview picture, which
+ * belongs with the reels and not with the photos. Null for ordinary photos.
+ */
+internal val MessageEntity.reelPicture: InstagramLink?
+    get() = if (kind == MessageEntity.KIND_PHOTO && !viewOnce && stackId == null && !isKeyboardImage) InstagramLink.find(body) else null
+
+/** Photos, Instagram, files and links shared in the chat, each in its own tab. */
 @Composable
 fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (MessageEntity) -> Unit) {
     val context = LocalContext.current
@@ -231,14 +238,20 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
     val media = remember(shown) {
         shown.filter {
             (it.kind == MessageEntity.KIND_PHOTO || it.kind == MessageEntity.KIND_VIDEO) &&
-                !it.viewOnce && !it.isKeyboardImage
+                !it.viewOnce && !it.isKeyboardImage && it.reelPicture == null
         }
     }
     val files = remember(shown) { shown.filter { it.kind == MessageEntity.KIND_FILE } }
     val allLinks = remember(shown) {
         shown.filter { !it.hasMedia }.flatMap { m -> findLinks(m.body).map { m to it } }
     }
-    val (reels, links) = remember(allLinks) { allLinks.partition { (_, url) -> InstagramLink.find(url) != null } }
+    val links = remember(allLinks) { allLinks.filter { (_, url) -> InstagramLink.find(url) == null } }
+    // Reels and posts sent with their preview picture, and the ones that went as a plain link.
+    val reels = remember(shown, allLinks) {
+        (shown.mapNotNull { m -> m.reelPicture?.let { m to it } } +
+            allLinks.mapNotNull { (m, url) -> InstagramLink.find(url)?.let { m to it } })
+            .sortedByDescending { (m, _) -> m.sentAt }
+    }
 
     Column(Modifier.fillMaxSize()) {
             TabRow(
@@ -246,11 +259,24 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
                 containerColor = MaterialTheme.colorScheme.background,
                 contentColor = MaterialTheme.colorScheme.onBackground,
             ) {
-                listOf("Images" to media.size, "Reels" to reels.size, "Docs" to files.size, "Links" to links.size).forEachIndexed { i, (label, n) ->
+                listOf(
+                    Triple(NookIcons.GalleryOutline, "Photos and videos", media.size),
+                    Triple(NookIcons.Instagram, "Instagram reels and posts", reels.size),
+                    Triple(NookIcons.FileOutline, "Files", files.size),
+                    Triple(NookIcons.Link, "Links", links.size),
+                ).forEachIndexed { i, (icon, label, n) ->
                     Tab(
                         selected = tab == i,
                         onClick = { tab = i },
-                        text = { Text(if (n > 0) "$label  $n" else label) },
+                        icon = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(icon, contentDescription = label)
+                                if (n > 0) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("$n", style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -264,6 +290,19 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         gridItems(media, key = { it.id }) { m -> MediaTile(m) { onOpenMedia(m) } }
+                    }
+                }
+                1 -> if (reels.isEmpty()) Hint("Reels and posts you send each other show up here.") else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(104.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        gridItems(reels, key = { (m, link) -> m.id + link.url }) { (m, link) ->
+                            ReelTile(m, link) { openInstagram(context, link.url) }
+                        }
                     }
                 }
                 2 -> if (files.isEmpty()) Hint("Files you send each other show up here.") else {
@@ -287,35 +326,19 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
                         }
                     }
                 }
-                else -> if ((if (tab == 1) reels else links).isEmpty()) {
-                    Hint(if (tab == 1) "Reels and posts you send each other show up here." else "Links you send each other show up here.")
-                } else {
+                else -> if (links.isEmpty()) Hint("Links you send each other show up here.") else {
                     LazyColumn(Modifier.fillMaxSize()) {
-                        items(if (tab == 1) reels else links, key = { (m, url) -> m.id + url }) { (m, url) ->
-                            val ig = remember(url) { InstagramLink.find(url) }
+                        items(links, key = { (m, url) -> m.id + url }) { (m, url) ->
                             SharedRow(
-                                icon = {
-                                    Icon(
-                                        if (ig != null) Icons.Filled.PlayArrow else Icons.Filled.Share,
-                                        null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                },
-                                title = when {
-                                    ig != null -> "Instagram ${ig.kind.lowercase()}" + (ig.account?.let { " · @$it" } ?: "")
-                                    else -> url.removePrefix("https://").removePrefix("http://").removePrefix("www.")
-                                },
+                                icon = { Icon(NookIcons.Link, null, tint = MaterialTheme.colorScheme.primary) },
+                                title = url.removePrefix("https://").removePrefix("http://").removePrefix("www."),
                                 subtitle = (if (m.outgoing) "You" else peerName) + ", " + Format.day(m.sentAt),
                                 onClick = {
                                     val full = if (url.startsWith("http", ignoreCase = true)) url else "https://$url"
-                                    if (ig != null) {
-                                        openInstagram(context, full)
-                                    } else {
-                                        try {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full)))
-                                        } catch (e: Exception) {
-                                            Toast.makeText(context, "No app can open this link", Toast.LENGTH_SHORT).show()
-                                        }
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full)))
+                                    } catch (e: Exception) {
+                                        Toast.makeText(context, "No app can open this link", Toast.LENGTH_SHORT).show()
                                     }
                                 },
                             )
@@ -326,8 +349,9 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
     }
 }
 
+/** A grid tile's picture, and whether it is the real one yet rather than the tiny blurred preview. */
 @Composable
-private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
+private fun tilePicture(m: MessageEntity): Pair<ImageBitmap?, Boolean> {
     val container = LocalContext.current.appContainer
     // The tiny blurred preview shows only until the real picture is decoded.
     val thumb = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb)?.asImageBitmap() }
@@ -338,6 +362,12 @@ private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
             null
         }
     }
+    return (sharp ?: thumb) to (sharp != null)
+}
+
+@Composable
+private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
+    val (shown, sharp) = tilePicture(m)
     Box(
         Modifier
             .aspectRatio(1f)
@@ -349,13 +379,12 @@ private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
             },
         contentAlignment = Alignment.Center,
     ) {
-        val shown = sharp ?: thumb
         if (shown != null) {
             Image(
                 shown,
                 null,
                 contentScale = ContentScale.Crop,
-                filterQuality = if (sharp != null) FilterQuality.Medium else FilterQuality.Low,
+                filterQuality = if (sharp) FilterQuality.Medium else FilterQuality.Low,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -370,6 +399,58 @@ private fun MediaTile(m: MessageEntity, onClick: () -> Unit) {
                     .align(Alignment.BottomStart)
                     .padding(4.dp)
                     .size(20.dp),
+            )
+        }
+    }
+}
+
+/** A shared reel or post: its preview picture with the poster's name, or the Instagram mark without one. */
+@Composable
+private fun ReelTile(m: MessageEntity, link: InstagramLink, onClick: () -> Unit) {
+    val (shown, sharp) = tilePicture(m)
+    val onPicture = if (shown != null) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+    Box(
+        Modifier
+            .aspectRatio(3f / 4f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClickLabel = "Open on Instagram", onClick = onClick)
+            .semantics {
+                contentDescription = "Instagram ${link.kind.lowercase()}" + (link.account?.let { " from @$it" } ?: "")
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (shown != null) {
+            Image(
+                shown,
+                null,
+                contentScale = ContentScale.Crop,
+                filterQuality = if (sharp) FilterQuality.Medium else FilterQuality.Low,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Icon(NookIcons.Instagram, null, tint = onPicture)
+        }
+        if (link.kind != "Post") {
+            Icon(
+                Icons.Filled.PlayArrow,
+                null,
+                tint = onPicture,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .size(20.dp),
+            )
+        }
+        link.account?.let {
+            Text(
+                "@$it",
+                color = onPicture,
+                style = if (shown == null) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelSmall.copy(
+                    shadow = Shadow(Color.Black.copy(alpha = 0.6f), blurRadius = 6f),
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.align(Alignment.BottomStart).padding(6.dp),
             )
         }
     }

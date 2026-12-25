@@ -192,6 +192,35 @@ object NookIcons {
         )
     }
 
+    /** Rounded camera outline, the tab for shared Instagram reels and posts. */
+    val Instagram: ImageVector by lazy {
+        icon(
+            "Instagram",
+            "M7.5,2C4.46,2 2,4.46 2,7.5v9C2,19.54 4.46,22 7.5,22h9c3.04,0 5.5,-2.46 5.5,-5.5v-9C22,4.46 19.54,2 16.5,2z" +
+                "M16.5,4C18.43,4 20,5.57 20,7.5v9c0,1.93 -1.57,3.5 -3.5,3.5h-9C5.57,20 4,18.43 4,16.5v-9C4,5.57 5.57,4 7.5,4z",
+            "M12,7c-2.76,0 -5,2.24 -5,5s2.24,5 5,5 5,-2.24 5,-5 -2.24,-5 -5,-5z" +
+                "M12,9c1.66,0 3,1.34 3,3s-1.34,3 -3,3 -3,-1.34 -3,-3 1.34,-3 3,-3z",
+            "M17.25,5.5c-0.69,0 -1.25,0.56 -1.25,1.25s0.56,1.25 1.25,1.25 1.25,-0.56 1.25,-1.25 -0.56,-1.25 -1.25,-1.25z",
+        )
+    }
+
+    val FileOutline: ImageVector by lazy {
+        icon(
+            "FileOutline",
+            "M14,2H6c-1.1,0 -1.99,0.9 -1.99,2L4,20c0,1.1 0.89,2 1.99,2H18c1.1,0 2,-0.9 2,-2V8l-6,-6z" +
+                "M6,20V4h7v5h5v11H6z",
+        )
+    }
+
+    val Link: ImageVector by lazy {
+        icon(
+            "Link",
+            "M3.9,12c0,-1.71 1.39,-3.1 3.1,-3.1h4V7H7c-2.76,0 -5,2.24 -5,5s2.24,5 5,5h4v-1.9H7c-1.71,0 -3.1,-1.39 -3.1,-3.1z" +
+                "M8,13h8v-2H8v2z" +
+                "M17,7h-4v1.9h4c1.71,0 3.1,1.39 3.1,3.1s-1.39,3.1 -3.1,3.1h-4V17h4c2.76,0 5,-2.24 5,-5s-2.24,-5 -5,-5z",
+        )
+    }
+
     val FlashOn: ImageVector by lazy { icon("FlashOn", "M7,2v11h3v9l7,-12h-4l4,-8z") }
 
     val FlashOff: ImageVector by lazy {
