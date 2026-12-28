@@ -17,6 +17,7 @@ import com.arnav.nook.data.db.preview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import com.arnav.nook.util.Format
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
@@ -38,6 +39,14 @@ class Received(
     val signal: JSONObject? = null,
     /** The laptop relay as the other phone has it set up, which also means that phone listens there. */
     val laptop: LaptopRelay? = null,
+    /** They reacted to this message of mine with this emoji. */
+    val reaction: Pair<MessageEntity, String>? = null,
+    /** They ask for this photo, video or file of mine again, because the relay no longer has it. */
+    val resend: String? = null,
+    /** Media I asked for again is on the relay now. */
+    val mediaAgain: Boolean = false,
+    /** Their Nook confirms messages that came through the main relay. */
+    val confirms: Boolean = false,
 ) {
     /** It decrypted: really from the other phone, and not seen before. */
     var genuine = false
@@ -69,7 +78,8 @@ class PeerTheme(
  *
  * Wire payloads (always inside the encryption):
  *   {"t":"m","id","b","ts","rp"?,"ex"?}  message; rp = id it replies to, ex = disappearing timer (s)
- *   {"t":"r","ts"}                       read everything you sent up to ts
+ *   {"t":"r","ts","h"?}                  read everything you sent up to ts; h = as in "lk", for the
+ *                                        latest messages however they came, which saves a receipt
  *   {"t":"x","id","e"}                   reaction on message id ("" removes it)
  *   {"t":"e","id","b"}                   edit of the sender's own message
  *   {"t":"d","id"}                       delete the sender's own message for both
@@ -95,8 +105,12 @@ class PeerTheme(
  *   {"t":"ls","u","k","at"}              laptop relay: u = its address ("" = none), k = access token, at = when
  *                                        it was set. Sent once this phone is connected to it, so it also
  *                                        means "I listen there". Shared so only one person has to type it.
- *   {"t":"lk","h":[...]}                 these envelopes reached me through the laptop (see [envelopeId]).
- *                                        Sent directly, never queued.
+ *   {"t":"lk","h":[...],"m"?}            these envelopes reached me through a relay (see [envelopeId]).
+ *                                        m = true from phones that also confirm what came through the main
+ *                                        relay. Sent directly, never queued.
+ *   {"t":"ra","id"}                      the relay no longer has this photo or file: please send it again.
+ *                                        Answered with the same "p" as before and a new u, or with "rn".
+ *   {"t":"rn","id"}                      I don't have that photo or file any more
  *   {"t":"lq"}                           are you there? Only its "lk" matters. Sent directly, never queued.
  *
  * A photo's u is an https:// relay address, or "nookdirect:<hash>" when the file was pushed over the
@@ -109,6 +123,10 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
     private val mediaLock = Mutex()
     /** Set when a shared media file may have lost its last message; cleared by [sweepSharedMedia]. */
     @Volatile private var sharedMediaDirty = true
+    /** Envelopes that came through the main relay and aren't confirmed yet. */
+    private val toConfirm = LinkedHashSet<String>()
+    /** The latest messages however they came: read receipts name them, in case a receipt is late or lost. */
+    private val lastReceived = ArrayDeque<String>()
     private val messages = db.messageDao()
     private val peers = db.peerDao()
 
@@ -214,15 +232,20 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         return true
     }
 
-    /** Encrypts, stores and queues a message. Returns false if it is too long. */
+    /** The messages a text goes out as: itself if it fits in one, else parts. Only the first is a reply. */
+    fun parts(text: String, replyTo: String?): List<String> =
+        Format.split(text) { part, first -> fits(part, if (first) replyTo else null) }
+
+    /** Encrypts, stores and queues a message, split into several if it's long. False if it's over [MAX_PARTS]. */
     suspend fun send(text: String, replyTo: String? = null): Boolean {
-        val body = text.trim()
-        if (body.isEmpty()) return true
-        if (!fits(body, replyTo)) return false
+        val bodies = parts(text, replyTo)
+        if (bodies.size > MAX_PARTS) return false
         lock.withLock {
             db.withTransaction {
                 val peer = peers.get() ?: return@withTransaction
-                sendLocked(UUID.randomUUID().toString(), body, replyTo, peer.disappearSeconds, existing = null)
+                bodies.forEachIndexed { i, body ->
+                    sendLocked(UUID.randomUUID().toString(), body, if (i == 0) replyTo else null, peer.disappearSeconds, existing = null)
+                }
                 Unit
             }
         }
@@ -250,22 +273,37 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
 
     /** Saves a message to be sent at [at]. Nothing is encrypted until then. */
     suspend fun schedule(text: String, replyTo: String?, at: Long): Boolean {
-        val body = text.trim()
-        if (body.isEmpty()) return true
-        if (!fits(body, replyTo)) return false
-        messages.insert(
-            MessageEntity(
-                id = UUID.randomUUID().toString(),
-                outgoing = true,
-                body = body,
-                sentAt = at,
-                localAt = at,
-                status = MessageEntity.SCHEDULED,
-                replyTo = replyTo,
-                scheduledAt = at,
+        val bodies = parts(text, replyTo)
+        if (bodies.size > MAX_PARTS) return false
+        bodies.forEachIndexed { i, body ->
+            messages.insert(
+                MessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    outgoing = true,
+                    body = body,
+                    sentAt = at,
+                    localAt = at,
+                    status = MessageEntity.SCHEDULED,
+                    replyTo = if (i == 0) replyTo else null,
+                    // A millisecond apart keeps the parts in order.
+                    scheduledAt = at + i,
+                )
             )
-        )
+        }
         return true
+    }
+
+    /** Changes a message that is still waiting for its time. False if it's too long or has gone already. */
+    suspend fun editScheduled(id: String, text: String, at: Long): Boolean = lock.withLock {
+        db.withTransaction {
+            val m = messages.get(id)
+            val body = text.trim()
+            if (m == null || m.status != MessageEntity.SCHEDULED || body.isEmpty() || !fits(body, m.replyTo)) {
+                return@withTransaction false
+            }
+            messages.update(m.copy(body = body, sentAt = at, localAt = at, scheduledAt = at))
+            true
+        }
     }
 
     /** Sends every scheduled message whose time has come. Returns how many were queued. */
@@ -338,6 +376,8 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 }
                 dropFile(m.mediaFile)
                 messages.update(m.tombstone())
+                // Posting it again later would bring it back on their phone.
+                db.outboxDao().removeRelayed(id)
                 enqueue(JSONObject().put("t", "d").put("id", id))
                 Unit
             }
@@ -439,9 +479,38 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         }
     }
 
-    /** Builds the receipt for envelopes that came through the laptop. */
+    /** Builds the receipt for envelopes that came through a relay. */
     suspend fun receiptEnvelope(ids: List<String>): OutboxEntity? =
-        signalEnvelope(JSONObject().put("t", "lk").put("h", JSONArray(ids)))
+        signalEnvelope(JSONObject().put("t", "lk").put("h", JSONArray(ids)).put("m", true))
+
+    /** What came through the main relay and still has to be confirmed, up to one receipt's worth. */
+    fun takeUnconfirmed(): List<String> = synchronized(toConfirm) {
+        toConfirm.take(MAX_RECEIPT).also { toConfirm.removeAll(it.toSet()) }
+    }
+
+    /** The receipt for [ids] couldn't be sent: they still have to be confirmed. */
+    fun putBackUnconfirmed(ids: List<String>) {
+        synchronized(toConfirm) { toConfirm.addAll(ids) }
+    }
+
+    private fun noteReceived(payload: String, viaRelay: Boolean) = synchronized(toConfirm) {
+        val id = envelopeId(payload)
+        if (viaRelay) toConfirm.add(id)
+        lastReceived.remove(id)
+        lastReceived.addLast(id)
+        while (lastReceived.size > MAX_RECEIPT) lastReceived.removeFirst()
+    }
+
+    /** Their phone has these envelopes: stop keeping them and mark their messages delivered. */
+    private suspend fun confirmed(ids: JSONArray, now: Long) {
+        if (ids.length() == 0) return
+        val got = (0 until ids.length()).mapTo(HashSet()) { ids.optString(it) }
+        for (item in db.outboxDao().unconfirmed()) {
+            if (envelopeId(item.payload) !in got) continue
+            db.outboxDao().remove(item.seq)
+            item.messageId?.let { messages.markDelivered(it, now) }
+        }
+    }
 
     /** Builds an "are you there?" for the laptop relay; any receipt answers it. */
     suspend fun pingEnvelope(): OutboxEntity? = signalEnvelope(JSONObject().put("t", "lq"))
@@ -471,7 +540,10 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             val newest = messages.newestUnreadSentAt() ?: return@withTransaction
             messages.markAllRead(System.currentTimeMillis())
             if (!sendReceipt) return@withTransaction
-            queued = enqueue(JSONObject().put("t", "r").put("ts", newest))
+            // It also confirms what came through the main relay, so that needs no receipt of its own.
+            val relayed = synchronized(toConfirm) { lastReceived.toList() }
+            queued = enqueue(JSONObject().put("t", "r").put("ts", newest).put("h", JSONArray(relayed)))
+            if (queued) synchronized(toConfirm) { toConfirm.removeAll(relayed.toSet()) }
             Unit
         }
         queued
@@ -490,7 +562,11 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             val envelope = try { Base64.getDecoder().decode(text.trim()) } catch (e: IllegalArgumentException) { null }
             val dec = envelope?.let { Session.decrypt(peer.session(), it) }
             if (dec == null) {
-                if (relayId != null) peers.setLastRelayId(relayId)
+                if (relayId != null) {
+                    peers.setLastRelayId(relayId)
+                    // They posted it again because my receipt never reached them.
+                    if (envelope != null && Session.isRepeat(peer.session(), envelope)) noteReceived(text, viaRelay = true)
+                }
                 return@withTransaction
             }
             peers.put(peer.with(dec.state, relayId ?: peer.lastRelayId))
@@ -499,6 +575,8 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             result = handle(json, peer)
             result.genuine = true
             result.wantsReceipt = json.optString("t") !in NO_RECEIPT
+            // Only chat messages are kept by the sender, so only those are worth a receipt.
+            if (json.optString("t") in setOf("m", "p")) noteReceived(text, viaRelay = relayId != null)
             Unit
         }
         result
@@ -523,10 +601,25 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 val inserted = messages.insert(msg) != -1L
                 return Received(message = if (inserted) msg else null, stopTyping = true)
             }
-            "r" -> messages.markSeenUpTo(json.optLong("ts"), now)
+            "r" -> {
+                val upTo = json.optLong("ts")
+                val ids = json.optJSONArray("h")
+                if (ids != null) {
+                    confirmed(ids, now)
+                    messages.markDeliveredSeenUpTo(upTo, now)
+                    return Received(confirms = true)
+                }
+                // An older Nook, which never confirms anything from the main relay.
+                messages.markSeenUpTo(upTo, now)
+                db.outboxDao().removeRelayedUpTo(upTo)
+            }
             "x" -> {
                 val m = messages.get(targetId)
-                if (m != null && !m.deleted) messages.update(m.copy(theirReaction = json.optString("e").ifBlank { null }))
+                val emoji = json.optString("e").ifBlank { null }
+                if (m != null && !m.deleted) {
+                    messages.update(m.copy(theirReaction = emoji))
+                    if (m.outgoing && emoji != null && emoji != m.theirReaction) return Received(reaction = m to emoji)
+                }
             }
             "e" -> {
                 val m = messages.get(targetId)
@@ -593,7 +686,15 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     thumb = if (viewOnce) null else json.optString("th").ifBlank { null }?.let(::unbase64),
                 )
                 val inserted = messages.insert(msg) != -1L
-                return Received(message = if (inserted) msg else null, stopTyping = true)
+                if (!inserted) return Received(mediaAgain = takeResent(msg))
+                return Received(message = msg, stopTyping = true)
+            }
+            "ra" -> return Received(resend = targetId)
+            "rn" -> {
+                val m = messages.get(targetId)
+                if (m != null && !m.outgoing && m.mediaState == MessageEntity.MEDIA_GONE) {
+                    messages.update(m.copy(mediaError = MessageEntity.GONE_LOST))
+                }
             }
             "o" -> {
                 val m = messages.get(targetId)
@@ -635,13 +736,25 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
             }
             "lk" -> {
                 val ids = json.optJSONArray("h") ?: return Received()
-                val got = (0 until ids.length()).mapTo(HashSet()) { ids.optString(it) }
-                for (item in db.outboxDao().held()) {
-                    if (envelopeId(item.payload) in got) db.outboxDao().remove(item.seq)
-                }
+                confirmed(ids, now)
+                return Received(confirms = json.optBoolean("m"))
             }
         }
         return Received()
+    }
+
+    /** Media I asked for again: [fresh] says where it is now. False if the message didn't need it. */
+    private suspend fun takeResent(fresh: MessageEntity): Boolean {
+        val m = messages.get(fresh.id) ?: return false
+        if (m.outgoing || m.deleted || m.viewOnce || m.mediaState != MessageEntity.MEDIA_GONE) return false
+        if (fresh.mediaState != MessageEntity.MEDIA_DOWNLOADING) return false
+        messages.update(
+            m.copy(
+                mediaState = MessageEntity.MEDIA_DOWNLOADING, mediaUrl = fresh.mediaUrl, mediaKey = fresh.mediaKey,
+                mediaHash = fresh.mediaHash, mediaError = null,
+            )
+        )
+        return true
     }
 
     /** The (url, key, hash) of a photo sent with a profile or theme, or null if there's none to fetch. */
@@ -680,14 +793,34 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
      * The next envelope to post, or null when there's nothing to do. With [viaLaptop], envelopes the
      * laptop took in the last [HELD_MS] are left alone, as the other phone may still confirm them.
      * Without it they come along in their turn, so nothing overtakes what may be stuck on the laptop.
+     * With [repost], messages the main relay took [REPOST_MS] ago without the other phone confirming
+     * them come up again, before the relay forgets them.
      */
-    suspend fun nextOutgoing(viaLaptop: Boolean): OutboxEntity? =
-        if (viaLaptop) db.outboxDao().firstNotHeld(System.currentTimeMillis() - HELD_MS) else db.outboxDao().first()
+    suspend fun nextOutgoing(viaLaptop: Boolean, repost: Boolean): OutboxEntity? {
+        val now = System.currentTimeMillis()
+        val relayedBefore = if (repost) now - REPOST_MS else 0L
+        return if (viaLaptop) db.outboxDao().firstNotHeld(now - HELD_MS, relayedBefore) else db.outboxDao().first(relayedBefore)
+    }
 
-    suspend fun markPosted(item: OutboxEntity) {
+    /** The main relay took it. A chat message is kept until the other phone confirms it; the rest is done with. */
+    suspend fun markRelayed(item: OutboxEntity) {
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            if (item.messageId == null) {
+                db.outboxDao().remove(item.seq)
+            } else {
+                db.outboxDao().markRelayed(item.seq, now)
+                messages.markPosted(item.messageId, now)
+            }
+            Unit
+        }
+    }
+
+    /** It went over the direct link, where the other phone confirms each one. */
+    suspend fun markDelivered(item: OutboxEntity) {
         db.withTransaction {
             db.outboxDao().remove(item.seq)
-            item.messageId?.let { messages.markPosted(it, System.currentTimeMillis()) }
+            item.messageId?.let { messages.markDelivered(it, System.currentTimeMillis()) }
             Unit
         }
     }
@@ -715,6 +848,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         val n = messages.deleteExpired(now)
         for (f in files) dropFile(f)
         sweepSharedMedia()
+        db.outboxDao().pruneRelayed(now - KEEP_UNCONFIRMED_MS)
         return n
     }
 
@@ -979,6 +1113,41 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         messages.update(m.copy(mediaState = MessageEntity.MEDIA_GONE, mediaUrl = null, mediaKey = null))
     }
 
+    /** Asks the other phone to send a photo, video or file again that the relay no longer has. */
+    suspend fun askAgain(id: String): Boolean = lock.withLock {
+        db.withTransaction {
+            val m = messages.get(id) ?: return@withTransaction false
+            if (m.outgoing || m.deleted || m.viewOnce || m.mediaState != MessageEntity.MEDIA_GONE) return@withTransaction false
+            messages.update(m.copy(mediaError = MessageEntity.GONE_ASKED))
+            enqueue(JSONObject().put("t", "ra").put("id", id))
+        }
+    }
+
+    /** They asked for [id] again: uploads it once more if it's still here, or tells them it isn't. */
+    suspend fun sendMediaAgain(id: String) {
+        val m = messages.get(id)
+        // Already on its way.
+        if (m?.mediaState == MessageEntity.MEDIA_UPLOADING) return
+        val sealed = m?.takeIf { it.outgoing && !it.deleted && !it.viewOnce }?.let { readSealed(it) }
+        lock.withLock {
+            db.withTransaction {
+                val now = messages.get(id)
+                if (sealed == null || now == null || now.deleted) {
+                    enqueue(JSONObject().put("t", "rn").put("id", id))
+                } else {
+                    // The file may have been stored again under another key since it was first sent.
+                    messages.update(
+                        now.copy(
+                            mediaState = MessageEntity.MEDIA_UPLOADING, mediaError = null, mediaUrl = null,
+                            mediaKey = m.mediaKey, mediaFile = m.mediaFile, mediaHash = MediaCrypto.digest(sealed),
+                        )
+                    )
+                }
+                Unit
+            }
+        }
+    }
+
     /** After their view-once photo has been looked at: destroy it here and tell them. */
     suspend fun finishViewOnce(id: String) {
         lock.withLock {
@@ -1036,6 +1205,15 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         /** How long the other phone gets to confirm an envelope on the laptop before it's sent again. */
         const val HELD_MS = 60_000L
 
+        /** ntfy.sh keeps messages for 12 hours, so an unconfirmed one is posted again a little sooner. */
+        const val REPOST_MS = 11 * 60 * 60 * 1000L
+
+        /** How long to keep trying to get a message to a phone that doesn't confirm it. */
+        private const val KEEP_UNCONFIRMED_MS = 14 * 24 * 60 * 60 * 1000L
+
+        /** The most envelopes one receipt names. */
+        private const val MAX_RECEIPT = 40
+
         /** Types whose loss doesn't matter, or that would answer each other for ever. */
         private val NO_RECEIPT = setOf("lk", "ty", "rt")
 
@@ -1047,11 +1225,17 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         /** Room a photo message needs besides its caption (address, key, hash, size, preview). */
         private const val PHOTO_OVERHEAD = 1_900
 
+        /** The most messages one long text is split into. */
+        const val MAX_PARTS = 10
+
         /** The most photos that can go together as one stack. */
         const val MAX_STACK = 20
 
-        /** The free relay takes files up to 15 MB; this leaves room for the encryption overhead. */
+        /** What your own relay takes (15 MB is ntfy's default), with room for the encryption overhead. */
         const val MAX_MEDIA_BYTES = 14_500_000
+
+        /** ntfy.sh takes files up to 2 MB, also with room for the encryption overhead. */
+        const val MAX_NTFY_SH_BYTES = 1_950_000
 
         /** While the direct link is up, bigger files can go straight to the other phone. */
         const val MAX_DIRECT_MEDIA_BYTES = 49_000_000
@@ -1062,8 +1246,22 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         /** Set by the direct link while it is open. */
         @Volatile var directLinkUp = false
 
+        /** The most the relay in use takes; kept up to date by the app container. */
+        @Volatile var relayMediaBytes = MAX_NTFY_SH_BYTES
+
         /** The largest file that can be sent right now. */
-        fun maxMediaBytes() = if (directLinkUp) MAX_DIRECT_MEDIA_BYTES else MAX_MEDIA_BYTES
+        fun maxMediaBytes() = if (directLinkUp) MAX_DIRECT_MEDIA_BYTES else relayMediaBytes
+
+        /** "2 MB", for telling people about [maxMediaBytes]. */
+        fun maxMediaLabel() = when (maxMediaBytes()) {
+            MAX_DIRECT_MEDIA_BYTES -> "49 MB"
+            MAX_MEDIA_BYTES -> "14 MB"
+            else -> "2 MB"
+        }
+
+        /** Why something is too big right now, and what helps. */
+        fun tooBigText() = "That's over the ${maxMediaLabel()} limit right now." +
+            if (directLinkUp) "" else " Bigger ones can go when Nook is open on both phones and they connect directly."
 
         /** Choices offered in the UI, in seconds. */
         val DISAPPEAR_OPTIONS = listOf(0L, 3_600L, 86_400L, 604_800L, 2_592_000L)

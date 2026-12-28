@@ -31,6 +31,10 @@ class VoicePlayer(private val context: Context) {
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
 
+    /** How fast voice notes play: 1, 1.5 or 2. Stays as set until Nook closes. */
+    private val _speed = MutableStateFlow(1f)
+    val speed: StateFlow<Float> = _speed
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var player: ExoPlayer? = null
     private var ticker: Job? = null
@@ -61,6 +65,7 @@ class VoicePlayer(private val context: Context) {
             }
         })
         exo.setMediaSource(source)
+        exo.setPlaybackSpeed(_speed.value)
         exo.prepare()
         exo.play()
         player = exo
@@ -71,6 +76,16 @@ class VoicePlayer(private val context: Context) {
                 delay(100)
             }
         }
+    }
+
+    /** 1x, 1.5x, 2x, and back to 1x. */
+    fun nextSpeed() {
+        _speed.value = when (_speed.value) {
+            1f -> 1.5f
+            1.5f -> 2f
+            else -> 1f
+        }
+        player?.setPlaybackSpeed(_speed.value)
     }
 
     fun seek(id: String, fraction: Float) {

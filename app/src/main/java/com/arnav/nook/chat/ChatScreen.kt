@@ -73,6 +73,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.arnav.nook.BubbleActivity
 import com.arnav.nook.Connection
+import com.arnav.nook.Draft
+import androidx.compose.runtime.snapshotFlow
 import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.ChatRepository
@@ -84,6 +86,7 @@ import com.arnav.nook.data.db.PeerEntity
 import com.arnav.nook.data.db.groupId
 import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.preview
+import com.arnav.nook.data.db.progress
 import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.Updater
 import com.arnav.nook.ui.NookIcons
@@ -118,7 +121,7 @@ private sealed class ChatRow {
 
 /** What a stack looks like as one message: its first photo, with whatever reactions any of them got. */
 private fun leadOf(stack: List<MessageEntity>): MessageEntity = stack.first().copy(
-    status = stack.minOf { it.status },
+    status = stack.minBy { it.progress }.status,
     myReaction = stack.firstNotNullOfOrNull { it.myReaction },
     theirReaction = stack.firstNotNullOfOrNull { it.theirReaction },
 )
@@ -186,7 +189,7 @@ fun ChatScreen(
     val typingUntil by container.peerTypingUntil.collectAsState()
     val bubbleStyle by container.settings.bubbleStyle.collectAsState()
     val wallpaper by container.settings.wallpaper.collectAsState()
-    // The header's lock: message notifications hidden completely for an hour.
+    // The header's bell: message notifications hidden completely for an hour.
     val muteUntil by container.settings.hideUntil.collectAsState()
     var muteTick by remember { mutableStateOf(System.currentTimeMillis()) }
     val muted = muteUntil > muteTick
@@ -344,12 +347,20 @@ fun ChatScreen(
         }
     }
 
-    var draft by rememberSaveable { mutableStateOf("") }
-    var replyingToId by rememberSaveable { mutableStateOf<String?>(null) }
-    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    // Kept in the container too, because this screen goes away while Settings, Search or the app lock shows.
+    var draft by rememberSaveable { mutableStateOf(container.draft.text) }
+    var replyingToId by rememberSaveable { mutableStateOf(container.draft.replyingTo) }
+    var editingId by rememberSaveable { mutableStateOf(container.draft.editing) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { Draft(draft, replyingToId, editingId) }.collect { container.draft = it }
+    }
     val replyingTo = replyingToId?.let { byId[it] }
     val editing = editingId?.let { byId[it] }
-    val tooLong = remember(draft, replyingToId) { !chat.fits(draft.trim(), replyingToId) }
+    // Long texts go as several messages; an edit has to stay one.
+    val partCount = remember(draft, replyingToId, editingId) {
+        if (chat.fits(draft.trim(), replyingToId)) 1 else if (editingId != null) 0 else chat.parts(draft, replyingToId).size
+    }
+    val tooLong = partCount == 0 || partCount > ChatRepository.MAX_PARTS
     val neverHeardBack = loaded && messages.isNotEmpty() && messages.none { !it.outgoing && !it.system }
     var showScheduled by remember { mutableStateOf(false) }
     var viewingId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -367,6 +378,9 @@ fun ChatScreen(
     val selected = remember(selectedRows) { selectedRows.map { it.m } }
     var confirmDelete by remember { mutableStateOf(false) }
     var infoFor by remember { mutableStateOf<String?>(null) }
+    // The message to react to with any emoji, and the scheduled one being changed.
+    var emojiFor by remember { mutableStateOf<String?>(null) }
+    var editScheduledId by rememberSaveable { mutableStateOf<String?>(null) }
     val clearSelection = { selectedIds = emptySet() }
 
     BackHandler(enabled = selectedIds.isNotEmpty()) { clearSelection() }
@@ -389,7 +403,17 @@ fun ChatScreen(
             },
             onJumpTo = jump,
             onOpenMedia = { m -> viewingStack = m.stackId; viewingId = m.id },
-            onRetryMedia = { m -> scope.launch { chat.retryUpload(m.id); container.kickMedia() } },
+            onRetryMedia = { m ->
+                scope.launch {
+                    if (m.mediaState != MessageEntity.MEDIA_GONE) {
+                        chat.retryUpload(m.id)
+                        container.kickMedia()
+                    } else if (m.mediaError != MessageEntity.GONE_LOST && chat.askAgain(m.id)) {
+                        container.kickOutbox()
+                        Toast.makeText(context, "Asked ${peer.name} to send it again", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
             onToggleSelect = { m ->
                 if (!m.system) {
                     selectedIds = if (m.id in selectedIds) selectedIds - m.id else selectedIds + m.id
@@ -400,7 +424,7 @@ fun ChatScreen(
 
     // ---------------------------------------------------------------- photos, video, files
     var cameraOpen by remember { mutableStateOf(false) }
-    var photoSource by remember { mutableStateOf<PhotoSource?>(null) }
+    val photoSource by container.pickedPhoto.collectAsState()
     // The keyboard goes away whenever a photo, the camera, the gallery or the file picker opens.
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -412,16 +436,16 @@ fun ChatScreen(
         if (cameraOpen || photoSource != null || viewingId != null) hideKeyboard()
     }
     // Two or more picked photos, waiting to be sent as one stack.
-    var photoStack by remember { mutableStateOf(emptyList<Uri>()) }
+    val photoStack by container.pickedStack.collectAsState()
     val pickContract = remember { ActivityResultContracts.PickMultipleVisualMedia(ChatRepository.MAX_STACK) }
     val pickPhoto = rememberLauncherForActivityResult(pickContract) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         val (videos, photos) = uris.partition { context.contentResolver.getType(it).orEmpty().startsWith("video") }
         when {
-            photos.isEmpty() -> photoSource = PhotoSource.Video(videos.first())
-            photos.size == 1 -> photoSource = PhotoSource.Gallery(photos.first())
+            photos.isEmpty() -> container.pickedPhoto.value = PhotoSource.Video(videos.first())
+            photos.size == 1 -> container.pickedPhoto.value = PhotoSource.Gallery(photos.first())
             // Older phones fall back to a picker that ignores the limit.
-            else -> photoStack = photos.take(ChatRepository.MAX_STACK)
+            else -> container.pickedStack.value = photos.take(ChatRepository.MAX_STACK)
         }
         val note = when {
             videos.isNotEmpty() && uris.size > 1 -> "Videos go one at a time, so " + if (photos.isEmpty()) "only the first was picked" else "only the photos were picked"
@@ -442,19 +466,18 @@ fun ChatScreen(
         val uri = s.uri
         val mime = s.mime.orEmpty()
         if (uri != null && (mime.startsWith("image") || mime.startsWith("video"))) {
-            photoSource = if (mime.startsWith("video")) PhotoSource.Video(uri) else PhotoSource.Gallery(uri)
+            container.pickedPhoto.value = if (mime.startsWith("video")) PhotoSource.Video(uri) else PhotoSource.Gallery(uri)
         }
         s.text?.let { t -> draft = if (draft.isBlank()) t else draft.trimEnd() + " " + t }
     }
-    var pendingFile by remember { mutableStateOf<PickedFile?>(null) }
+    val pendingFile by container.pickedFile.collectAsState()
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val info = describeFile(context, uri)
             if (info.size > ChatRepository.maxMediaBytes()) {
-                val limit = if (ChatRepository.directLinkUp) "49 MB" else "14 MB"
-                Toast.makeText(context, "Files can be up to $limit right now", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, ChatRepository.tooBigText(), Toast.LENGTH_LONG).show()
             } else {
-                pendingFile = info
+                container.pickedFile.value = info
             }
         }
     }
@@ -686,6 +709,20 @@ fun ChatScreen(
                     onDismiss = { container.updater.bannerDismissed.value = true },
                 )
             }
+            // A month without a backup: a reminder, which "Not now" puts off for another month.
+            val lastBackup by container.settings.lastBackup.collectAsState()
+            val backupReminded by container.settings.backupReminded.collectAsState()
+            AnimatedVisibility(
+                visible = selectedIds.isEmpty() && now - maxOf(lastBackup, backupReminded, peer.pairedAt) > BACKUP_REMINDER_MS,
+            ) {
+                Banner(
+                    text = if (lastBackup == 0L) "This chat has never been backed up from this phone. If the phone is lost, so are your messages."
+                        else "Your last backup was on ${Format.day(lastBackup)}.",
+                    action = "Back up in Settings",
+                    onAction = onOpenSettings,
+                    onDismiss = { container.settings.setBackupReminded(System.currentTimeMillis()) },
+                )
+            }
             // After "Pair again" with a different key: stays until they confirm the codes match.
             val keyChanged by container.settings.keyChangeUnchecked.collectAsState()
             var showSafetyCode by remember { mutableStateOf(false) }
@@ -745,7 +782,13 @@ fun ChatScreen(
                 // Quick reactions for a single selected message pop up above that bubble.
                 val single = selected.singleOrNull()
                 val reactionBar: @Composable () -> Unit = {
-                    ReactionStrip(current = single?.myReaction) { e ->
+                    ReactionStrip(
+                        current = single?.myReaction,
+                        onMore = {
+                            emojiFor = single?.id
+                            clearSelection()
+                        },
+                    ) { e ->
                         val m = single ?: return@ReactionStrip
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         clearSelection()
@@ -824,10 +867,14 @@ fun ChatScreen(
                 }
             }
 
-            AnimatedVisibility(visible = tooLong) {
+            AnimatedVisibility(visible = partCount != 1) {
                 Text(
-                    "Too long for one message. Split it into a few.",
-                    color = MaterialTheme.colorScheme.error,
+                    when {
+                        partCount == 0 -> "Too long for one message. Shorten it to save the edit."
+                        tooLong -> "Too long to send at once"
+                        else -> "Long message: it will go as $partCount messages"
+                    },
+                    color = if (tooLong) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 20.dp),
                 )
@@ -841,7 +888,7 @@ fun ChatScreen(
                     for (img in images) {
                         val p = container.photos.prepareKeyboardImage(img.uri, img.mime)
                         if (p == null) {
-                            Toast.makeText(context, "Couldn't send that sticker", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Couldn't send that. It may be over ${ChatRepository.maxMediaLabel()}.", Toast.LENGTH_SHORT).show()
                             continue
                         }
                         val mime = if (img.mime in PhotoStore.KEEP_AS_IS) img.mime else "image/jpeg"
@@ -953,8 +1000,8 @@ fun ChatScreen(
         if (cameraOpen && photoSource == null && photoStack.isEmpty()) {
             CameraScreen(
                 onClose = { cameraOpen = false },
-                onCaptured = { bitmap -> photoSource = PhotoSource.Camera(bitmap) },
-                onVideo = { uri -> photoSource = PhotoSource.Video(uri) },
+                onCaptured = { bitmap -> container.pickedPhoto.value = PhotoSource.Camera(bitmap) },
+                onVideo = { uri -> container.pickedPhoto.value = PhotoSource.Video(uri) },
                 onPickGallery = launchGallery,
             )
         }
@@ -964,17 +1011,21 @@ fun ChatScreen(
             PhotoComposeScreen(
                 source = sending,
                 // Cancelling goes back to the camera if that's where the photo came from.
-                onCancel = { photoSource = null },
+                onCancel = { container.pickedPhoto.value = null },
                 onSend = { media, caption, viewOnce ->
                     val replyId = replyingToId
-                    photoSource = null
+                    container.pickedPhoto.value = null
                     cameraOpen = false
                     replyingToId = null
                     scope.launch {
                         if (chat.sendMedia(media, caption, viewOnce, replyId)) {
                             container.kickMedia()
                         } else {
-                            Toast.makeText(context, "Caption too long", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                if (chat.captionFits(caption)) ChatRepository.tooBigText() else "Caption too long",
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                     }
                 },
@@ -984,10 +1035,10 @@ fun ChatScreen(
         if (photoStack.isNotEmpty()) {
             StackComposeScreen(
                 uris = photoStack,
-                onCancel = { photoStack = emptyList() },
+                onCancel = { container.pickedStack.value = emptyList() },
                 onSend = { photos, caption ->
                     val replyId = replyingToId
-                    photoStack = emptyList()
+                    container.pickedStack.value = emptyList()
                     cameraOpen = false
                     replyingToId = null
                     // Not tied to this screen, so leaving the chat can't cut a stack short.
@@ -1044,12 +1095,12 @@ fun ChatScreen(
     // ---------------------------------------------------------------- dialogs
     pendingFile?.let { f ->
         AlertDialog(
-            onDismissRequest = { pendingFile = null },
+            onDismissRequest = { container.pickedFile.value = null },
             title = { Text("Send file?") },
             text = { Text("${f.name}\n${humanSize(f.size)}") },
             confirmButton = {
                 TextButton(onClick = {
-                    pendingFile = null
+                    container.pickedFile.value = null
                     val replyId = replyingToId
                     replyingToId = null
                     scope.launch {
@@ -1065,11 +1116,11 @@ fun ChatScreen(
                             caption = "", viewOnce = false, replyTo = replyId,
                         )
                         if (ok) container.kickMedia()
-                        else Toast.makeText(context, "That file is too large", Toast.LENGTH_SHORT).show()
+                        else Toast.makeText(context, ChatRepository.tooBigText(), Toast.LENGTH_LONG).show()
                     }
                 }) { Text("Send") }
             },
-            dismissButton = { TextButton(onClick = { pendingFile = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { container.pickedFile.value = null }) { Text("Cancel") } },
         )
     }
 
@@ -1104,15 +1155,46 @@ fun ChatScreen(
         }
     }
 
+    emojiFor?.let { id ->
+        EmojiDialog(
+            onPick = { e ->
+                emojiFor = null
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                val target = reactionTarget(id)
+                scope.launch { chat.react(target, e); container.kickOutbox() }
+            },
+            onDismiss = { emojiFor = null },
+        )
+    }
+
+    scheduled.firstOrNull { it.id == editScheduledId }?.let { m ->
+        EditScheduledDialog(
+            m,
+            fits = { chat.fits(it, m.replyTo) },
+            onSave = { text, at ->
+                editScheduledId = null
+                scope.launch {
+                    val ok = chat.editScheduled(m.id, text, at)
+                    container.runScheduled()
+                    if (!ok) Toast.makeText(context, "That message has already gone", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = { editScheduledId = null },
+        )
+    }
+
     if (showScheduled) {
         ScheduledDialog(
             items = scheduled,
+            onEdit = { m -> showScheduled = false; editScheduledId = m.id },
             onSendNow = { id -> scope.launch { if (chat.sendScheduledNow(id) > 0) container.kickOutbox() } },
             onCancel = { id -> scope.launch { chat.cancelScheduled(id); container.runScheduled() } },
             onDismiss = { showScheduled = false },
         )
     }
 }
+
+private const val BACKUP_REMINDER_MS = 30L * 24 * 60 * 60 * 1000
 
 /** Copies one message as-is, or several as "[time] Name: text" lines. */
 /**

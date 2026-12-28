@@ -245,6 +245,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
 
     // Backup: ask for a passphrase, then where to save, then write it on the app's own scope.
     val backupRunning by container.backupRunning.collectAsState()
+    val lastBackup by s.lastBackup.collectAsState()
     var backupDialog by remember { mutableStateOf(false) }
     var backupPass by remember { mutableStateOf<CharArray?>(null) }
     val backupSaver = rememberLauncherForActivityResult(
@@ -270,6 +271,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             } finally {
                 pass.fill(' ')
             }
+            if (ok) container.settings.setLastBackup(System.currentTimeMillis())
             withContext(Dispatchers.Main) {
                 Toast.makeText(
                     appContext,
@@ -584,7 +586,11 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 Item(
                     Icons.Filled.Lock,
                     "Back up chat",
-                    if (backupRunning) "Backing up… keep Nook open" else null,
+                    when {
+                        backupRunning -> "Backing up… keep Nook open"
+                        lastBackup == 0L -> "Never backed up from this phone"
+                        else -> "Last backup: ${Format.day(lastBackup)}, ${Format.time(lastBackup)}"
+                    },
                 ) {
                     if (!backupRunning) backupDialog = true
                 }

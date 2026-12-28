@@ -1036,7 +1036,7 @@ private fun RecordingBar(voice: VoiceUi, dragX: Float) {
 }
 
 /** Date picker, then time picker. Only times at least a minute ahead are accepted. */
-private fun pickDateTime(context: Context, onPicked: (Long) -> Unit) {
+internal fun pickDateTime(context: Context, onPicked: (Long) -> Unit) {
     val now = Calendar.getInstance()
     DatePickerDialog(
         context,

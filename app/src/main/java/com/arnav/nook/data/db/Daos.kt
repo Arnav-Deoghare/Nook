@@ -78,8 +78,26 @@ interface MessageDao {
     @Query("UPDATE messages SET status = ${MessageEntity.SENT}, postedAt = :now WHERE id = :id AND status = ${MessageEntity.PENDING}")
     suspend fun markPosted(id: String, now: Long)
 
-    @Query("UPDATE messages SET status = ${MessageEntity.SEEN}, seenAt = :now WHERE outgoing = 1 AND status = ${MessageEntity.SENT} AND sentAt <= :upTo")
+    /** Their phone has it. Leaves messages alone that are already marked read. */
+    @Query(
+        "UPDATE messages SET status = ${MessageEntity.DELIVERED}, deliveredAt = :now, postedAt = COALESCE(postedAt, :now) " +
+            "WHERE id = :id AND outgoing = 1 AND status IN (${MessageEntity.PENDING}, ${MessageEntity.SENT})",
+    )
+    suspend fun markDelivered(id: String, now: Long)
+
+    @Query(
+        "UPDATE messages SET status = ${MessageEntity.SEEN}, seenAt = :now " +
+            "WHERE outgoing = 1 AND status IN (${MessageEntity.SENT}, ${MessageEntity.DELIVERED}) AND sentAt <= :upTo",
+    )
     suspend fun markSeenUpTo(upTo: Long, now: Long)
+
+    /** The same, but not for messages their phone hasn't confirmed: they can't have read those. */
+    @Query(
+        "UPDATE messages SET status = ${MessageEntity.SEEN}, seenAt = :now " +
+            "WHERE outgoing = 1 AND status IN (${MessageEntity.SENT}, ${MessageEntity.DELIVERED}) AND sentAt <= :upTo " +
+            "AND id NOT IN (SELECT messageId FROM outbox WHERE messageId IS NOT NULL)",
+    )
+    suspend fun markDeliveredSeenUpTo(upTo: Long, now: Long)
 
     @Query("SELECT MAX(sentAt) FROM messages WHERE outgoing = 0 AND status = ${MessageEntity.UNREAD}")
     suspend fun newestUnreadSentAt(): Long?
@@ -140,15 +158,38 @@ interface OutboxDao {
     @Insert
     suspend fun add(item: OutboxEntity): Long
 
-    @Query("SELECT * FROM outbox ORDER BY seq ASC LIMIT 1")
-    suspend fun first(): OutboxEntity?
+    /** The next envelope to post: a new one, or one the main relay took at or before [relayedBefore]. */
+    @Query("SELECT * FROM outbox WHERE relayAt IS NULL OR relayAt <= :relayedBefore ORDER BY seq ASC LIMIT 1")
+    suspend fun first(relayedBefore: Long): OutboxEntity?
 
     /** Like [first], but passes over envelopes the laptop took after [heldSince]: those can still be confirmed. */
-    @Query("SELECT * FROM outbox WHERE laptopAt IS NULL OR laptopAt <= :heldSince ORDER BY seq ASC LIMIT 1")
-    suspend fun firstNotHeld(heldSince: Long): OutboxEntity?
+    @Query(
+        "SELECT * FROM outbox WHERE (laptopAt IS NULL OR laptopAt <= :heldSince) " +
+            "AND (relayAt IS NULL OR relayAt <= :relayedBefore) ORDER BY seq ASC LIMIT 1",
+    )
+    suspend fun firstNotHeld(heldSince: Long, relayedBefore: Long): OutboxEntity?
 
-    @Query("SELECT * FROM outbox WHERE laptopAt IS NOT NULL ORDER BY seq ASC")
-    suspend fun held(): List<OutboxEntity>
+    /** Everything the other phone could confirm: chat messages, and whatever the laptop took. */
+    @Query("SELECT * FROM outbox WHERE messageId IS NOT NULL OR laptopAt IS NOT NULL ORDER BY seq ASC")
+    suspend fun unconfirmed(): List<OutboxEntity>
+
+    /** The main relay took it. It no longer counts as waiting on the laptop. */
+    @Query("UPDATE outbox SET relayAt = :now, laptopAt = NULL WHERE seq = :seq")
+    suspend fun markRelayed(seq: Long, now: Long)
+
+    @Query("DELETE FROM outbox WHERE relayAt IS NOT NULL AND messageId = :messageId")
+    suspend fun removeRelayed(messageId: String)
+
+    /** Stops waiting for messages up to [upTo], for a phone whose Nook doesn't confirm them. */
+    @Query("DELETE FROM outbox WHERE relayAt IS NOT NULL AND messageId IN (SELECT id FROM messages WHERE sentAt <= :upTo)")
+    suspend fun removeRelayedUpTo(upTo: Long)
+
+    /** Gives up on messages first posted before [postedBefore], and on ones no longer on this phone. */
+    @Query(
+        "DELETE FROM outbox WHERE relayAt IS NOT NULL AND messageId NOT IN " +
+            "(SELECT id FROM messages WHERE postedAt IS NULL OR postedAt > :postedBefore)",
+    )
+    suspend fun pruneRelayed(postedBefore: Long)
 
     @Query("SELECT MIN(laptopAt) FROM outbox")
     suspend fun oldestHeldAt(): Long?

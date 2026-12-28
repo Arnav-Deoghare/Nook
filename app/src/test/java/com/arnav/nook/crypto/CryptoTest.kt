@@ -1,7 +1,11 @@
 package com.arnav.nook.crypto
 
+import com.arnav.nook.data.ChatRepository
+import com.arnav.nook.data.VideoPrep
+import com.arnav.nook.util.Format
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -246,5 +250,63 @@ class CryptoTest {
         assertEquals("new phone", String(d!!.plaintext))
         // Without the jump the new phone would reuse numbers the other side has already seen.
         assertNull(Session.decrypt(b, Session.encrypt(backup, "reused".toByteArray()).envelope))
+    }
+
+    @Test
+    fun repeatsAreRecognisedButFreshAndSkippedOnesAreNot() {
+        val (a, b) = pair()
+        val one = Session.encrypt(a.session, "one".toByteArray())
+        val two = Session.encrypt(one.state, "two".toByteArray())
+        assertFalse(Session.isRepeat(b.session, one.envelope))
+        val gotTwo = Session.decrypt(b.session, two.envelope)!!.state
+        // "one" was skipped over, so it can still arrive; "two" can't be read twice.
+        assertFalse(Session.isRepeat(gotTwo, one.envelope))
+        assertTrue(Session.isRepeat(gotTwo, two.envelope))
+        assertNull(Session.decrypt(gotTwo, two.envelope))
+        assertFalse(Session.isRepeat(gotTwo, "junk".toByteArray()))
+    }
+
+    // ---------------------------------------------------------------- splitting long messages
+
+    private fun split(text: String, max: Int) = Format.split(text) { part, _ -> part.toByteArray().size <= max }
+
+    @Test
+    fun shortTextStaysWhole() {
+        assertEquals(listOf("hello there"), split("  hello there ", 100))
+        assertEquals(emptyList<String>(), split("   ", 100))
+    }
+
+    @Test
+    fun longTextIsCutAtSentencesAndWordsWithoutLosingAny() {
+        val text = (1..400).joinToString(" ") { if (it % 9 == 0) "word$it." else "word$it" }
+        val parts = split(text, 200)
+        assertTrue(parts.size > 5)
+        assertTrue(parts.all { it.toByteArray().size <= 200 })
+        assertEquals(text, parts.joinToString(" "))
+        assertTrue(parts.first().endsWith("."))
+    }
+
+    @Test
+    fun textWithoutSpacesIsCutBetweenCharacters() {
+        val text = "\uD83D\uDE00".repeat(300)
+        val parts = split(text, 101)
+        assertEquals(text, parts.joinToString(""))
+        assertTrue(parts.all { it.toByteArray().size <= 101 && !it.last().isHighSurrogate() })
+        val hindi = "\u0928\u092E\u0938".repeat(400)
+        assertEquals(hindi, split(hindi, 250).joinToString(""))
+    }
+
+    // ---------------------------------------------------------------- fitting videos to the relay
+
+    @Test
+    fun videoQualityFollowsTheSizeLimit() {
+        assertEquals(720, VideoPrep.qualityFor(60_000, false, ChatRepository.MAX_MEDIA_BYTES)!!.height)
+        assertEquals(1_500_000, VideoPrep.qualityFor(60_000, false, ChatRepository.MAX_MEDIA_BYTES)!!.bitrate)
+        assertNotNull(VideoPrep.qualityFor(30_000, false, ChatRepository.MAX_NTFY_SH_BYTES))
+        assertNull(VideoPrep.qualityFor(60_000, false, ChatRepository.MAX_NTFY_SH_BYTES))
+        for (ms in listOf(1L, 5_000L, 15_000L, 30_000L)) {
+            val q = VideoPrep.qualityFor(ms, false, ChatRepository.MAX_NTFY_SH_BYTES)!!
+            assertTrue((q.bitrate + 135_000L) * ms / 8000 <= ChatRepository.MAX_NTFY_SH_BYTES)
+        }
     }
 }

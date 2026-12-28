@@ -20,7 +20,7 @@ A private, end-to-end encrypted chat for exactly two Android phones. It has no a
 - **Typing indicator:** Off by default, because each signal uses relay quota. Turn on **Send typing indicator** in Settings to share yours. You always see theirs.
 - **Disappearing messages:** Set in Settings for both phones. New messages are removed from both phones after 1 hour, 24 hours, 7 days or 30 days. A notice in the chat shows who changed it.
 - **Voice notes:** Hold the mic button to record. Slide left to cancel, or slide up to lock and keep recording hands-free. Voice notes are compressed AAC, encrypted like photos, and show a waveform.
-- **Videos and files:** Pick a video from **+**. It's compressed to 720p and cut to the first 60 seconds before sending. Any other file up to about 14 MB can be sent with **+ > File**. Files open in your usual apps through a temporary copy, which is deleted afterwards.
+- **Videos and files:** Pick a video from **+**. It's compressed to 720p, or smaller if it has to fit the relay, and cut to the first 60 seconds before sending. Any other file can be sent with **+ > File**. The size limit depends on the connection: 49 MB on a direct link, about 14 MB through your own relay, about 1.9 MB through ntfy.sh. Files open in your usual apps through a temporary copy, which is deleted afterwards.
 - **Notifications:** Reply straight from the notification, or mark the chat as read. The app icon shows a badge with the number of unread messages.
 - **Select several messages:** Long-press a message, then tap others. Copy, star, share to another app, or delete them (for you, or for both if they're all yours).
 - **Message info:** Long-press a message, then tap Info, to see when it was sent, delivered and read.
@@ -56,11 +56,11 @@ The first update replaces the version 1 database. On first launch, each phone sh
 
 ## Limits worth knowing
 
-- The free ntfy.sh relay keeps photo, video, voice and file uploads for only a few hours. A phone downloads photos as soon as the message arrives, so this only matters if it's offline that long. In that case the photo shows **expired**.
+- The free ntfy.sh relay keeps photo, video, voice and file uploads for only a few hours. A phone downloads photos as soon as the message arrives, so this only matters if it's offline that long. In that case the photo shows **expired**, and a tap asks the other phone to send it again.
 
-- ntfy.sh keeps undelivered messages for about **12 hours**. If a phone is offline longer than that, it misses them.
+- ntfy.sh keeps undelivered messages for about **12 hours**. Each phone confirms what it received, and messages still unconfirmed after 11 hours are posted again, for up to 14 days. This needs a version with receipts on both phones.
 - The free ntfy.sh tier has a daily message limit per IP (roughly 250). Read receipts are sent once per batch to save quota. If you hit the limit, messages wait and retry automatically. To remove the limit, run your own ntfy server and enter its address (and optional token) under **Settings > Connection > Relay server** on both phones.
-- One message holds up to about 2,800 bytes of text.
+- One message holds up to about 2,800 bytes of text. Longer texts are sent as several messages, up to 10.
 - This is a personal, unaudited app built on standard primitives. There's no break-in recovery: someone who gets the decrypted app data from an unlocked phone can read messages sent afterwards. Pairing again fixes that.
 
 ## Stack

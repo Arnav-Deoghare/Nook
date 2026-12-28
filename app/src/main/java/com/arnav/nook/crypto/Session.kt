@@ -124,6 +124,18 @@ object Session {
         return Decrypted(next, plain)
     }
 
+    /**
+     * True if [envelope] carries a number that was already used up, so [decrypt] refuses it: a copy
+     * of a message read before (or junk made to look like one, so don't trust it with anything).
+     */
+    fun isRepeat(state: SessionState, envelope: ByteArray): Boolean {
+        if (envelope.size < HEADER + Primitives.GCM_NONCE + 16) return false
+        val buf = ByteBuffer.wrap(envelope)
+        if (buf.get() != VERSION) return false
+        val counter = buf.getLong()
+        return counter >= 0 && counter < state.recvCounter && counter !in state.skipped
+    }
+
     /** How far a restored phone jumps its sending chain. Well inside the other side's [MAX_SKIP]. */
     const val RESTORE_JUMP = 1000L
 

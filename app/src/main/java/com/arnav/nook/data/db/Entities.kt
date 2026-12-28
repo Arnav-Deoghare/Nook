@@ -111,6 +111,10 @@ class MessageEntity(
     val stackId: String? = null,
     /** Place in the stack, from 0. The first photo carries the caption and stands for the stack. */
     @ColumnInfo(defaultValue = "0") val stackIndex: Int = 0,
+
+    // ---- Delivery receipts (database version 7). ----
+    /** When their phone confirmed it has my message. */
+    val deliveredAt: Long? = null,
 ) {
     fun copy(
         body: String = this.body,
@@ -128,6 +132,7 @@ class MessageEntity(
         mediaState: Int = this.mediaState,
         mediaUrl: String? = this.mediaUrl,
         mediaKey: ByteArray? = this.mediaKey,
+        mediaHash: String? = this.mediaHash,
         mediaFile: String? = this.mediaFile,
         thumb: ByteArray? = this.thumb,
         mediaError: String? = this.mediaError,
@@ -138,7 +143,7 @@ class MessageEntity(
         isPhoto, viewOnce, opened, mediaState, mediaUrl, mediaKey, mediaHash, mediaFile,
         mediaWidth, mediaHeight, thumb, mediaError,
         mediaKind, mediaName, mediaMime, mediaSize, mediaDuration, waveform, postedAt, seenAt, readAt,
-        stackId, stackIndex,
+        stackId, stackIndex, deliveredAt,
     )
 
     companion object {
@@ -158,11 +163,19 @@ class MessageEntity(
         /** The relay no longer has it, or it was a view-once photo that has been opened. */
         const val MEDIA_GONE = 5
 
+        // What [mediaError] says about media of theirs that is gone
+        /** I asked them to send it again. */
+        const val GONE_ASKED = "asked"
+        /** They don't have it any more either. */
+        const val GONE_LOST = "lost"
+
         // Outgoing
         const val PENDING = 0
         const val SENT = 1
         const val SEEN = 2
         const val SCHEDULED = 3
+        /** Their phone has it but they haven't read it. Comes between [SENT] and [SEEN]; see [progress]. */
+        const val DELIVERED = 4
 
         // Incoming
         const val UNREAD = 10
@@ -184,6 +197,11 @@ class OutboxEntity(
      * it, and goes through the public relay if that doesn't happen. Null while still to be posted.
      */
     val laptopAt: Long? = null,
+    /**
+     * When the main relay last took it (database version 7). Chat messages are kept until the other
+     * phone confirms them, and posted again before the relay forgets them. Null while still to be posted.
+     */
+    val relayAt: Long? = null,
 )
 
 /** What kind of media a message carries (rows from before voice and video only had isPhoto). */
@@ -192,6 +210,15 @@ val MessageEntity.kind: Int
         mediaKind != MessageEntity.KIND_NONE -> mediaKind
         isPhoto -> MessageEntity.KIND_PHOTO
         else -> MessageEntity.KIND_NONE
+    }
+
+/** How far my message has got, for comparing: the [MessageEntity.status] numbers aren't in order. */
+val MessageEntity.progress: Int
+    get() = when (status) {
+        MessageEntity.PENDING -> 0
+        MessageEntity.SENT -> 1
+        MessageEntity.DELIVERED -> 2
+        else -> 3
     }
 
 /** The same for every photo of a stack, and the message's own id for anything else. */

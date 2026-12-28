@@ -33,6 +33,7 @@ object Notifications {
     private const val CHANNEL_MESSAGES = "messages"
     const val RELAY_ID = 1
     private const val MESSAGE_ID = 2
+    private const val REACTION_ID = 3
 
     /** The chat's shortcut: long-press the app icon, the share sheet's people row, and conversation notifications. */
     private const val SHORTCUT_ID = "chat"
@@ -262,7 +263,39 @@ object Notifications {
         post(context, MESSAGE_ID, builder.build())
     }
 
-    fun cancelMessages(context: Context) = NotificationManagerCompat.from(context).cancel(MESSAGE_ID)
+    /** They reacted to one of your messages. Follows the same muting as messages; a newer one replaces it. */
+    fun reaction(context: Context, peerName: String, text: String) {
+        val settings = context.appContainer.settings
+        if (settings.hideUntil.value > System.currentTimeMillis()) return
+        val channel = messageChannelId(settings)
+        post(
+            context, REACTION_ID,
+            NotificationCompat.Builder(context, channel)
+                .setSmallIcon(R.drawable.ic_stat_nook)
+                .setContentTitle(peerName)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .setSilent(settings.isQuietNow())
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(
+                    NotificationCompat.Builder(context, channel)
+                        .setSmallIcon(R.drawable.ic_stat_nook)
+                        .setContentTitle("Nook")
+                        .setContentText("New reaction")
+                        .build()
+                )
+                .setContentIntent(openApp(context))
+                .build(),
+        )
+    }
+
+    fun cancelMessages(context: Context) {
+        val nm = NotificationManagerCompat.from(context)
+        nm.cancel(MESSAGE_ID)
+        nm.cancel(REACTION_ID)
+    }
 
     fun cancelAll(context: Context) = NotificationManagerCompat.from(context).cancelAll()
 

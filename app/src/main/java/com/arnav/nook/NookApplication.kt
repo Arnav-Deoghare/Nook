@@ -3,8 +3,11 @@ package com.arnav.nook
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Log
 import androidx.room.withTransaction
+import com.arnav.nook.chat.PhotoSource
+import com.arnav.nook.chat.PickedFile
 import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.crypto.KeyVault
 import com.arnav.nook.data.ChatRepository
@@ -16,7 +19,9 @@ import com.arnav.nook.data.VoicePlayer
 import com.arnav.nook.data.VoiceRecorder
 import com.arnav.nook.data.SettingsStore
 import com.arnav.nook.data.db.NookDatabase
+import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.OutboxEntity
+import com.arnav.nook.data.db.preview
 import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.NtfyClient
 import com.arnav.nook.crypto.MediaCrypto
@@ -24,6 +29,7 @@ import com.arnav.nook.data.PeerProfile
 import com.arnav.nook.data.PeerTheme
 import com.arnav.nook.ui.theme.Accents
 import com.arnav.nook.ui.theme.WallpaperNames
+import com.arnav.nook.util.Format
 import kotlinx.coroutines.Job
 import java.security.SecureRandom
 import com.arnav.nook.transport.RelayService
@@ -63,12 +69,14 @@ class NookApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        Format.use24Hour = android.text.format.DateFormat.is24HourFormat(this)
         container = AppContainer(this)
         // Every time Nook comes to the screen, try to go direct with the other phone.
         androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
             androidx.lifecycle.LifecycleEventObserver { _, event ->
                 when (event) {
                     androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                        Format.use24Hour = android.text.format.DateFormat.is24HourFormat(this)
                         container.direct.setAppOpen(true)
                         container.laptopWake.trySend(Unit)
                     }
@@ -83,7 +91,13 @@ class NookApplication : Application() {
 enum class Connection { OFFLINE, CONNECTING, CONNECTED }
 
 /** ntfy.sh refuses attachments larger than this (encrypted size). */
+private const val NTFY_SH_FILE_LIMIT = 2_000_000
+
+/** Other relays take 15 MB unless their owner changed it. */
 private const val RELAY_FILE_LIMIT = 15_000_000
+
+/** Receipts for the main relay wait this long, so a burst needs only one and a read receipt can do the job. */
+private const val RECEIPT_DELAY_MS = 3_000L
 
 /** After hearing from the other phone through the laptop, it counts as reachable there this long. */
 private const val LAPTOP_FRESH_MS = 60_000L
@@ -152,6 +166,7 @@ class AppContainer(private val app: Application) {
     /** When something last came from the other phone through the laptop, so it's surely listening there. */
     private val laptopHeardAt = MutableStateFlow(0L)
     private val laptopReceipts = Channel<String>(Channel.UNLIMITED)
+    private val relayReceiptKick = Channel<Unit>(Channel.CONFLATED)
 
     /** Last reason the outbox could not post, or null when everything went through. */
     val sendProblem = MutableStateFlow<String?>(null)
@@ -161,6 +176,15 @@ class AppContainer(private val app: Application) {
 
     /** Forces screenshot blocking on, e.g. while a view-once photo is open. */
     val forceSecure = MutableStateFlow(false)
+
+    /**
+     * What you were writing, and what you picked to send. Kept here so it's still there after another
+     * screen, or the app lock, took the chat's place. In memory only.
+     */
+    @Volatile var draft = Draft()
+    val pickedPhoto = MutableStateFlow<PhotoSource?>(null)
+    val pickedStack = MutableStateFlow<List<Uri>>(emptyList())
+    val pickedFile = MutableStateFlow<PickedFile?>(null)
 
     /** Something shared to Nook from another app, until the chat takes it. */
     val incomingShare = MutableStateFlow<SharedContent?>(null)
@@ -203,6 +227,14 @@ class AppContainer(private val app: Application) {
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
         appScope.launch { runLaptopReceipts() }
+        appScope.launch { runRelayReceipts() }
+        // How big a file can be depends on which relay would take it.
+        appScope.launch {
+            combine(laptopConnected, settings.laptopConfirmed, settings.laptop, settings.relayUrl, chat.peer) { up, confirmed, _, main, peer ->
+                val viaLaptop = up && peer != null && confirmed == settings.laptopKey(peer.pairedAt)
+                if (viaLaptop || !isNtfySh(main)) ChatRepository.MAX_MEDIA_BYTES else ChatRepository.MAX_NTFY_SH_BYTES
+            }.collect { ChatRepository.relayMediaBytes = it }
+        }
         // Copies of the same photo or video share one file; this folds together ones saved before that.
         appScope.launch {
             ready.first { it }
@@ -433,10 +465,29 @@ class AppContainer(private val app: Application) {
         r.theme?.let { onPeerTheme(it) }
         r.laptop?.let { onPeerLaptop(it) }
         r.signal?.let { s -> appScope.launch { direct.onSignal(s) } }
+        if (r.confirms) chat.currentPeer()?.let { settings.relayConfirmedFor = it.pairedAt }
+        r.resend?.let {
+            chat.sendMediaAgain(it)
+            kickMedia()
+            kickOutbox()
+        }
+        if (r.mediaAgain) kickMedia()
+        r.reaction?.let { (m, emoji) -> onReaction(m, emoji) }
         r.message?.let { m ->
             if (m.hasMedia) kickMedia()
             onNewMessage(m.stackId)
         }
+        // After the read receipt, if there is one: that confirms them too.
+        relayReceiptKick.trySend(Unit)
+    }
+
+    private suspend fun onReaction(m: MessageEntity, emoji: String) {
+        if (chatVisible.value) return
+        val peer = chat.currentPeer() ?: return
+        Notifications.reaction(
+            app, peer.name,
+            if (settings.notificationPreview.value) "Reacted $emoji to “${m.preview()}”" else "Reacted to a message",
+        )
     }
 
     private suspend fun onNewMessage(stackId: String?) {
@@ -505,7 +556,37 @@ class AppContainer(private val app: Application) {
             val r = relay.uploadAttachment(sealed, laptop)
             if (r is NtfyClient.UploadResult.Ok && r.url.startsWith(laptop.url + "/")) return r
         }
+        val limit = if (isNtfySh(settings.relayUrl.value)) NTFY_SH_FILE_LIMIT else RELAY_FILE_LIMIT
+        if (sealed.size > limit) {
+            return NtfyClient.UploadResult.Failed("Too big without a direct connection. Retry with the chat open on both phones.")
+        }
         return relay.uploadAttachment(sealed)
+    }
+
+    private fun isNtfySh(url: String) = url.trimEnd('/').equals(SettingsStore.DEFAULT_RELAY, ignoreCase = true)
+
+    /** Sends receipts for messages that came through the main relay and no read receipt has confirmed. */
+    private suspend fun runRelayReceipts() {
+        while (true) {
+            relayReceiptKick.receive()
+            delay(RECEIPT_DELAY_MS)
+            while (true) {
+                val ids = chat.takeUnconfirmed()
+                if (ids.isEmpty()) break
+                val sent = try {
+                    val env = chat.receiptEnvelope(ids)
+                    env != null && (direct.sendQuick(env.payload) || publishNow(env))
+                } catch (e: Exception) {
+                    Log.w("NookRelay", "Receipt failed: ${e.message}")
+                    false
+                }
+                if (!sent) {
+                    // If this never works out they post the message again, and that is confirmed then.
+                    chat.putBackUnconfirmed(ids)
+                    delay(60_000L)
+                }
+            }
+        }
     }
 
     /** The laptop connection opened; [key] is the setup it belongs to. Tells the other phone once. */
@@ -594,11 +675,13 @@ class AppContainer(private val app: Application) {
      * Posts queued envelopes in order, one at a time: over the direct link if it's open, else through
      * the laptop, else the main relay, waiting politely when that pushes back. What the laptop takes
      * stays queued until the other phone confirms it, and goes through the main relay if it doesn't.
+     * Chat messages the main relay takes are kept as well, and posted again if they're still
+     * unconfirmed when it's about to forget them.
      */
     private suspend fun runOutbox() {
         while (true) {
             val laptop = try { if (direct.isUp) null else laptopForSending() } catch (e: Exception) { null }
-            val item = try { chat.nextOutgoing(viaLaptop = laptop != null) } catch (e: Exception) { null }
+            val item = try { chat.nextOutgoing(viaLaptop = laptop != null, repost = theyConfirm()) } catch (e: Exception) { null }
             if (item == null) {
                 sendProblem.value = null
                 val held = try { chat.oldestHeldAt() } catch (e: Exception) { null }
@@ -623,13 +706,13 @@ class AppContainer(private val app: Application) {
             }
             // Straight to the other phone when the direct link is open; the relay otherwise.
             if (direct.isUp && direct.sendEnvelope(item.payload)) {
-                chat.markPosted(item)
+                chat.markDelivered(item)
                 sendProblem.value = null
                 continue
             }
             when (val r = relay.publish(item.topic, item.payload)) {
                 is NtfyClient.PublishResult.Ok -> {
-                    chat.markPosted(item)
+                    chat.markRelayed(item)
                     sendProblem.value = null
                 }
                 is NtfyClient.PublishResult.RetryLater -> {
@@ -638,6 +721,12 @@ class AppContainer(private val app: Application) {
                 }
             }
         }
+    }
+
+    /** Their Nook confirms messages from the main relay. Older ones don't, so nothing is posted twice for them. */
+    private suspend fun theyConfirm(): Boolean {
+        val at = settings.relayConfirmedFor
+        return at != 0L && chat.currentPeer()?.pairedAt == at
     }
 
     /**
@@ -675,10 +764,6 @@ class AppContainer(private val app: Application) {
                             kickOutbox()
                             continue@uploads
                         }
-                    }
-                    if (sealed.size > RELAY_FILE_LIMIT) {
-                        chat.failUpload(m.id, "Too big without a direct connection. Retry with the chat open on both phones.")
-                        continue@uploads
                     }
                     when (val r = upload(sealed)) {
                         is NtfyClient.UploadResult.Ok -> {
@@ -888,6 +973,9 @@ class AppContainer(private val app: Application) {
         Notifications.removeShortcuts(app)
     }
 }
+
+/** A message being written: its text, and what it answers or edits. */
+class Draft(val text: String = "", val replyingTo: String? = null, val editing: String? = null)
 
 /** Version of the backup file's contents; bumped only if the layout inside changes. */
 private const val BACKUP_FORMAT = 1

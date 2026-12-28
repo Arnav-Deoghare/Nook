@@ -166,6 +166,7 @@ fun PhotoComposeScreen(
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(source, muted) {
+        failed = null
         try {
             when (source) {
                 is PhotoSource.Video -> {
@@ -194,7 +195,8 @@ fun PhotoComposeScreen(
                 }
             }
         } catch (e: VideoPrep.TooLargeException) {
-            failed = "This video is too large to send, even compressed."
+            failed = "This video is too long for the ${ChatRepository.maxMediaLabel()} limit right now. " +
+                "About 30 seconds fits. Longer ones can go when Nook is open on both phones and they connect directly."
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1061,7 +1063,7 @@ fun PhotoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () ->
             .clickable {
                 when (m.mediaState) {
                     MessageEntity.MEDIA_READY -> if (bitmap != null) onOpen()
-                    MessageEntity.MEDIA_FAILED -> onRetry()
+                    MessageEntity.MEDIA_FAILED, MessageEntity.MEDIA_GONE -> onRetry()
                     else -> Unit
                 }
             },
@@ -1086,7 +1088,7 @@ fun PhotoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () ->
                     contentAlignment = Alignment.Center,
                 ) { CircularProgressIndicator(Modifier.size(26.dp), color = Color.White, strokeWidth = 2.dp) }
             MessageEntity.MEDIA_FAILED -> Overlay("Not sent. Tap to retry")
-            MessageEntity.MEDIA_GONE -> Overlay("Photo expired on the relay")
+            MessageEntity.MEDIA_GONE -> Overlay(goneText(m))
         }
     }
     if (m.mediaState == MessageEntity.MEDIA_UPLOADING && m.mediaError != null) {
@@ -1142,7 +1144,7 @@ private fun StickerContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             .width(170.dp)
             .aspectRatio(ratio)
             .semantics { contentDescription = if (m.mediaMime == "image/gif") "GIF" else "Sticker" }
-            .clickable(enabled = m.mediaState == MessageEntity.MEDIA_FAILED) { onRetry() },
+            .clickable(enabled = m.mediaState == MessageEntity.MEDIA_FAILED || m.mediaState == MessageEntity.MEDIA_GONE) { onRetry() },
         contentAlignment = Alignment.Center,
     ) {
         if (d != null) {
@@ -1158,9 +1160,17 @@ private fun StickerContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             MessageEntity.MEDIA_UPLOADING, MessageEntity.MEDIA_DOWNLOADING ->
                 CircularProgressIndicator(Modifier.size(26.dp), color = fg, strokeWidth = 2.dp)
             MessageEntity.MEDIA_FAILED -> Overlay("Not sent. Tap to retry")
-            MessageEntity.MEDIA_GONE -> Overlay("Expired on the relay")
+            MessageEntity.MEDIA_GONE -> Overlay(goneText(m))
         }
     }
+}
+
+/** What stands in for media the relay no longer has. Tapping it asks the other phone to send it again. */
+fun goneText(m: MessageEntity): String = when {
+    m.outgoing -> "Expired on the relay"
+    m.mediaError == MessageEntity.GONE_ASKED -> "Expired. Asked to resend"
+    m.mediaError == MessageEntity.GONE_LOST -> "Gone from their phone too"
+    else -> "Expired. Tap to ask again"
 }
 
 @Composable

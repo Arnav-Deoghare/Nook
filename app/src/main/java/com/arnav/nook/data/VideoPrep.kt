@@ -29,8 +29,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Shrinks a video to 720p (H.264, about 1.5 Mbit/s) and at most 60 seconds, so it fits the
- * free relay's 15 MB limit. Processing happens on the phone; the result goes into memory and the
+ * Shrinks a video to at most 60 seconds and 720p (H.264, about 1.5 Mbit/s), or less when it
+ * wouldn't fit what can be sent right now (see [ChatRepository.maxMediaBytes]). Processing happens on the phone; the result goes into memory and the
  * scratch file is deleted straight away.
  */
 class VideoPrep(private val context: Context, private val photos: PhotoStore) {
@@ -58,8 +58,10 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
         val trimmed = original > MAX_MS
         val out = photos.workFile("video.mp4")
         out.delete()
+        val quality = qualityFor(if (original > 0) minOf(original, MAX_MS) else MAX_MS, muted, ChatRepository.maxMediaBytes())
+            ?: throw TooLargeException()
         try {
-            withContext(Dispatchers.Main) { transform(uri, out.absolutePath, muted, onProgress) }
+            withContext(Dispatchers.Main) { transform(uri, out.absolutePath, muted, quality, onProgress) }
             val bytes = withContext(Dispatchers.IO) { out.readBytes() }
             if (bytes.size > ChatRepository.maxMediaBytes()) throw TooLargeException()
             val info = retrieve(Uri.fromFile(out)) { r ->
@@ -88,11 +90,11 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
     private class Info(val width: Int, val height: Int, val durationMs: Long, val frame: Bitmap?)
 
     @OptIn(UnstableApi::class)
-    private suspend fun transform(uri: Uri, outPath: String, muted: Boolean, onProgress: (Int) -> Unit) =
+    private suspend fun transform(uri: Uri, outPath: String, muted: Boolean, quality: Quality, onProgress: (Int) -> Unit) =
         suspendCancellableCoroutine { cont ->
             val handler = Handler(Looper.getMainLooper())
             val encoders = DefaultEncoderFactory.Builder(context)
-                .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(BITRATE).build())
+                .setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(quality.bitrate).build())
                 .build()
             lateinit var poll: Runnable
             val transformer = Transformer.Builder(context)
@@ -116,7 +118,7 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
                 .setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setEndPositionMs(MAX_MS).build())
                 .build()
             val edited = EditedMediaItem.Builder(item)
-                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
+                .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(quality.height))))
                 .setRemoveAudio(muted)
                 .build()
             val holder = ProgressHolder()
@@ -164,5 +166,23 @@ class VideoPrep(private val context: Context, private val photos: PhotoStore) {
     companion object {
         const val MAX_MS = 60_000L
         private const val BITRATE = 1_500_000
+        /** Below this a video isn't worth watching, so it's refused instead. */
+        private const val MIN_BITRATE = 300_000
+        private const val AUDIO_BITRATE = 135_000
+
+        class Quality(val bitrate: Int, val height: Int)
+
+        /** The best quality that keeps [durationMs] of video under [maxBytes], or null if it would be too poor. */
+        fun qualityFor(durationMs: Long, muted: Boolean, maxBytes: Int): Quality? {
+            // Encoders don't hit their target exactly, so aim a tenth lower.
+            val total = maxBytes * 8L * 9 / 10 * 1000 / durationMs.coerceAtLeast(1)
+            val video = minOf(total - if (muted) 0 else AUDIO_BITRATE, BITRATE.toLong()).toInt()
+            return when {
+                video >= 1_200_000 -> Quality(video, 720)
+                video >= 600_000 -> Quality(video, 480)
+                video >= MIN_BITRATE -> Quality(video, 360)
+                else -> null
+            }
+        }
     }
 }

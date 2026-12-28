@@ -77,6 +77,17 @@ import com.arnav.nook.data.db.hasMedia
 import com.arnav.nook.data.db.kind
 import com.arnav.nook.data.db.preview
 import com.arnav.nook.ui.NookIcons
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import com.arnav.nook.util.Format
 
 // ---------------------------------------------------------------- top bars
@@ -92,7 +103,7 @@ fun ChatTopBar(
     onSettings: () -> Unit,
     /** Tapping their name opens the chat's photos, files and links. */
     onOpenShared: () -> Unit = {},
-    /** Notifications hidden right now; the lock button hides them for an hour or brings them back. */
+    /** Notifications hidden right now; the bell button hides them for an hour or brings them back. */
     muted: Boolean = false,
     onToggleMute: () -> Unit = {},
 ) {
@@ -149,7 +160,7 @@ fun ChatTopBar(
             }
             IconButton(onClick = onToggleMute) {
                 Icon(
-                    Icons.Filled.Lock,
+                    if (muted) NookIcons.BellOff else Icons.Filled.Notifications,
                     contentDescription = if (muted) "Notifications hidden. Tap to turn them back on" else "Hide notifications for 1 hour",
                     tint = if (muted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 )
@@ -287,13 +298,15 @@ fun SelectionBar(a: SelectionActions) {
     }
 }
 
-/** Quick reactions, popped up above a message when it's the only one selected. */
+/** Quick reactions, popped up above a message when it's the only one selected. The plus offers any emoji. */
 @Composable
-fun ReactionStrip(current: String?, onPick: (String) -> Unit) {
+fun ReactionStrip(current: String?, onMore: () -> Unit, onPick: (String) -> Unit) {
+    // A reaction that isn't one of the usual ones takes the last place, so it can be tapped off again.
+    val shownReactions = if (current == null || current in REACTIONS) REACTIONS else REACTIONS.dropLast(1) + current
     Box(Modifier.padding(4.dp)) {
         Surface(shape = RoundedCornerShape(28.dp), tonalElevation = 6.dp, shadowElevation = 8.dp) {
-            Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-                for ((i, e) in REACTIONS.withIndex()) {
+            Row(Modifier.padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                for ((i, e) in shownReactions.withIndex()) {
                     val chosen = current == e
                     var shown by remember { mutableStateOf(false) }
                     androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -311,10 +324,54 @@ fun ReactionStrip(current: String?, onPick: (String) -> Unit) {
                         )
                     }
                 }
+                IconButton(onClick = onMore, modifier = Modifier.size(40.dp)) {
+                    Icon(NookIcons.AddCircleOutline, contentDescription = "Any other emoji")
+                }
             }
         }
     }
 }
+
+/** More emoji to react with, and a box that takes any emoji from the keyboard. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun EmojiDialog(onPick: (String) -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("React") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = "",
+                    onValueChange = { typed -> Format.firstEmoji(typed)?.let(onPick) },
+                    placeholder = { Text("Any emoji from your keyboard") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(12.dp))
+                FlowRow {
+                    for (e in MORE_REACTIONS) {
+                        Text(
+                            e,
+                            fontSize = 26.sp,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable(onClickLabel = "React with $e") { onPick(e) }
+                                .padding(8.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private val MORE_REACTIONS = listOf(
+    "🔥", "😍", "🥰", "😘", "🤣", "😊", "😎", "🤩", "🥳", "🤔", "🙄", "😏", "😅", "😭", "😡", "🤯",
+    "😱", "🥺", "😴", "🤮", "💀", "👀", "👏", "🙌", "💪", "🤝", "👎", "👌", "✌️", "🫶", "💯", "🎉",
+    "💔", "💜", "💙", "💚", "🌹", "✨", "🍕", "☕",
+)
 
 // ---------------------------------------------------------------- dialogs
 
@@ -361,6 +418,13 @@ fun MessageInfoDialog(m: MessageEntity, peerName: String, readReceipts: Boolean,
                 if (m.outgoing) {
                     InfoRow("Sent", Format.full(m.sentAt))
                     InfoRow("Reached the relay", m.postedAt?.let { Format.full(it) } ?: if (m.status == MessageEntity.PENDING) "Waiting to send" else "Yes")
+                    InfoRow(
+                        "Delivered",
+                        m.deliveredAt?.let { Format.full(it) } ?: when (m.status) {
+                            MessageEntity.DELIVERED, MessageEntity.SEEN -> "Yes"
+                            else -> "Not confirmed yet"
+                        },
+                    )
                     InfoRow(
                         "Read by $peerName",
                         m.seenAt?.let { Format.full(it) } ?: when {
@@ -413,6 +477,7 @@ private fun InfoRow(label: String, value: String) {
 @Composable
 fun ScheduledDialog(
     items: List<MessageEntity>,
+    onEdit: (MessageEntity) -> Unit,
     onSendNow: (String) -> Unit,
     onCancel: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -433,6 +498,7 @@ fun ScheduledDialog(
                     )
                     Text(m.body, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Row {
+                        TextButton(onClick = { onEdit(m) }) { Text("Edit") }
                         TextButton(onClick = { onSendNow(m.id) }) { Text("Send now") }
                         TextButton(onClick = { onCancel(m.id) }) { Text("Cancel it") }
                     }
@@ -440,6 +506,37 @@ fun ScheduledDialog(
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+/** Changes the text or the time of a message that hasn't gone yet. */
+@Composable
+fun EditScheduledDialog(m: MessageEntity, fits: (String) -> Boolean, onSave: (String, Long) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var text by rememberSaveable(m.id) { mutableStateOf(m.body) }
+    var at by rememberSaveable(m.id) { mutableLongStateOf(m.scheduledAt ?: m.sentAt) }
+    val ok = remember(text) { fits(text.trim()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit scheduled message") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    maxLines = 6,
+                    isError = !ok,
+                    supportingText = if (ok) null else ({ Text("Too long for one message") }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = { pickDateTime(context) { at = it } }) {
+                    Text(Format.day(at) + ", " + Format.time(at))
+                }
+            }
+        },
+        confirmButton = { TextButton(enabled = ok && text.isNotBlank(), onClick = { onSave(text, at) }) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
 

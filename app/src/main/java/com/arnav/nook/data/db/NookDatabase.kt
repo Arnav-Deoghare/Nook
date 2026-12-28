@@ -11,7 +11,7 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 
 @Database(
     entities = [IdentityEntity::class, PeerEntity::class, MessageEntity::class, OutboxEntity::class],
-    version = 6,
+    version = 7,
     exportSchema = false,
 )
 abstract class NookDatabase : RoomDatabase() {
@@ -23,7 +23,7 @@ abstract class NookDatabase : RoomDatabase() {
     companion object {
         const val NAME = "nook.db"
         /** Must match the version in @Database above. Backups from a higher version are refused. */
-        const val VERSION = 6
+        const val VERSION = 7
 
         /** Version 3 adds photos. Existing chats and pairing are kept. */
         private val MIGRATION_2_3 = object : Migration(2, 3) {
@@ -80,13 +80,21 @@ abstract class NookDatabase : RoomDatabase() {
             }
         }
 
+        /** Version 7 adds delivery receipts for messages sent through the main relay. */
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveredAt INTEGER")
+                db.execSQL("ALTER TABLE outbox ADD COLUMN relayAt INTEGER")
+            }
+        }
+
         /** Opens the database encrypted with SQLCipher (AES-256), using the Keystore-protected passphrase. */
         fun open(context: Context): NookDatabase {
             System.loadLibrary("sqlcipher")
             val passphrase = KeyVault.databasePassphrase(context)
             return Room.databaseBuilder(context, NookDatabase::class.java, NAME)
                 .openHelperFactory(SupportOpenHelperFactory(passphrase))
-                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                 // Version 1 was a test build only. Every later change comes with a real Migration.
                 .fallbackToDestructiveMigrationFrom(1)
                 .build()

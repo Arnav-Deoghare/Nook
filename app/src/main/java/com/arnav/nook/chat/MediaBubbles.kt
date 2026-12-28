@@ -59,6 +59,8 @@ import com.arnav.nook.appContainer
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.kind
 import com.arnav.nook.ui.NookIcons
+import com.arnav.nook.ui.theme.LocalBubbleColors
+import androidx.compose.ui.text.style.TextAlign
 import kotlinx.coroutines.launch
 
 /** The media part of a bubble, whatever the kind. */
@@ -96,6 +98,7 @@ fun StackContent(
     val failed = photos.filter { it.mediaState == MessageEntity.MEDIA_FAILED }
     val ready = photos.filter { it.mediaState == MessageEntity.MEDIA_READY && it.mediaFile != null }
     val sending = photos.count { it.mediaState == MessageEntity.MEDIA_UPLOADING }
+    val gone = photos.filter { it.mediaState == MessageEntity.MEDIA_GONE && !it.outgoing }
     val arriving = photos.any { it.mediaState == MessageEntity.MEDIA_DOWNLOADING }
     // Some piles lean left and others right, but each one always looks the same.
     val lean = if ((photos.first().stackId.hashCode() and 1) == 0) 1f else -1f
@@ -108,7 +111,11 @@ fun StackContent(
             .combinedClickable(
                 onLongClick = onLongPress,
                 onClick = {
-                    if (failed.isNotEmpty()) onRetry(failed) else ready.firstOrNull()?.let(onOpen)
+                    when {
+                        failed.isNotEmpty() -> onRetry(failed)
+                        ready.isNotEmpty() -> onOpen(ready.first())
+                        gone.isNotEmpty() -> onRetry(gone)
+                    }
                 },
             ),
         contentAlignment = Alignment.Center,
@@ -137,7 +144,7 @@ fun StackContent(
                 color = Color.White,
                 strokeWidth = 2.dp,
             )
-            ready.isEmpty() -> Overlay("Photos expired on the relay")
+            ready.isEmpty() -> Overlay(goneText(gone.firstOrNull() ?: photos.first()))
         }
         Text(
             "${photos.size}",
@@ -148,6 +155,18 @@ fun StackContent(
                 .padding(6.dp)
                 .background(Color.Black.copy(alpha = 0.65f), CircleShape)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+    // Some made it and some didn't: the pile opens the ones that are here, this line asks for the rest.
+    val missing = gone.filter { it.mediaError == null }
+    if (ready.isNotEmpty() && missing.isNotEmpty()) {
+        Text(
+            "${missing.size} expired. Tap to ask again",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .clickable { onRetry(missing) }
+                .padding(vertical = 6.dp),
         )
     }
     photos.firstOrNull { it.mediaState == MessageEntity.MEDIA_UPLOADING && it.mediaError != null }?.let { MediaProblem(it, fg) }
@@ -179,7 +198,12 @@ private fun Print(m: MessageEntity, modifier: Modifier) {
 @Composable
 private fun VideoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetry: () -> Unit) {
     val container = LocalContext.current.appContainer
-    val poster = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb) }
+    // The tiny blurred preview shows only until the video's first frame is read.
+    val thumb = remember(m.id, m.thumb) { container.photos.thumbBitmap(m.thumb) }
+    val frame by produceState<Bitmap?>(null, m.id, m.mediaFile) {
+        value = if (m.mediaFile != null) container.photos.gridBitmap(m) else null
+    }
+    val poster = frame ?: thumb
     val ratio = if (m.mediaWidth > 0 && m.mediaHeight > 0) (m.mediaWidth.toFloat() / m.mediaHeight).coerceIn(0.6f, 1.8f) else 16f / 9f
     Box(
         Modifier
@@ -190,7 +214,7 @@ private fun VideoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetr
             .clickable {
                 when (m.mediaState) {
                     MessageEntity.MEDIA_READY -> onOpen()
-                    MessageEntity.MEDIA_FAILED -> onRetry()
+                    MessageEntity.MEDIA_FAILED, MessageEntity.MEDIA_GONE -> onRetry()
                     else -> Unit
                 }
             },
@@ -215,7 +239,7 @@ private fun VideoContent(m: MessageEntity, fg: Color, onOpen: () -> Unit, onRetr
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(32.dp)) }
             MessageEntity.MEDIA_FAILED -> Overlay("Not sent. Tap to retry")
-            else -> Overlay("Video expired on the relay")
+            else -> Overlay(goneText(m))
         }
         if (m.mediaDuration > 0) {
             Text(
@@ -240,18 +264,21 @@ private fun VoiceContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
     val container = context.appContainer
     val scope = rememberCoroutineScope()
     val state by container.voicePlayer.state.collectAsState()
+    val speed by container.voicePlayer.speed.collectAsState()
     val current = state.id == m.id
     val playing = current && state.playing
     val duration = if (current && state.durationMs > 0) state.durationMs else m.mediaDuration
     val progress = if (current && duration > 0) state.positionMs.toFloat() / duration else 0f
     val ready = m.mediaState == MessageEntity.MEDIA_READY && m.mediaFile != null
 
+    // My own bubble is the accent colour itself, so there the controls take the text colour instead.
+    val accent = if (m.outgoing) fg else MaterialTheme.colorScheme.primary
     Row(Modifier.widthIn(min = 220.dp, max = 260.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier
                 .size(42.dp)
                 .clip(CircleShape)
-                .background(if (m.outgoing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer)
+                .background(if (m.outgoing) fg else MaterialTheme.colorScheme.primaryContainer)
                 .clickable {
                     when {
                         ready -> scope.launch {
@@ -259,12 +286,12 @@ private fun VoiceContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
                             if (bytes != null) container.voicePlayer.toggle(m.id, bytes)
                             else Toast.makeText(context, "Couldn't play that", Toast.LENGTH_SHORT).show()
                         }
-                        m.mediaState == MessageEntity.MEDIA_FAILED -> onRetry()
+                        m.mediaState == MessageEntity.MEDIA_FAILED || m.mediaState == MessageEntity.MEDIA_GONE -> onRetry()
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            val tint = if (m.outgoing) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer
+            val tint = if (m.outgoing) LocalBubbleColors.current.mine.first() else MaterialTheme.colorScheme.onPrimaryContainer
             when {
                 m.mediaState == MessageEntity.MEDIA_UPLOADING || m.mediaState == MessageEntity.MEDIA_DOWNLOADING ->
                     CircularProgressIndicator(Modifier.size(22.dp), color = tint, strokeWidth = 2.dp)
@@ -277,7 +304,7 @@ private fun VoiceContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             Waveform(
                 bars = m.waveform,
                 progress = progress,
-                played = if (m.outgoing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary,
+                played = accent,
                 unplayed = fg.copy(alpha = 0.3f),
                 modifier = Modifier
                     .height(30.dp)
@@ -289,13 +316,28 @@ private fun VoiceContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             )
             Text(
                 when {
-                    m.mediaState == MessageEntity.MEDIA_GONE -> "Expired on the relay"
+                    m.mediaState == MessageEntity.MEDIA_GONE -> goneText(m)
                     m.mediaState == MessageEntity.MEDIA_FAILED -> "Not sent. Tap to retry"
                     current -> clock(state.positionMs) + " / " + clock(duration)
                     else -> clock(duration)
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = fg.copy(alpha = 0.65f),
+            )
+        }
+        if (current) {
+            Spacer(Modifier.width(6.dp))
+            Text(
+                if (speed == 1.5f) "1.5×" else "${speed.toInt()}×",
+                color = fg,
+                style = MaterialTheme.typography.labelLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(fg.copy(alpha = 0.15f))
+                    .clickable(onClickLabel = "Change playback speed") { container.voicePlayer.nextSpeed() }
+                    .widthIn(min = 44.dp)
+                    .padding(vertical = 8.dp),
             )
         }
     }
@@ -339,7 +381,7 @@ private fun FileContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             .clickable {
                 when {
                     ready -> scope.launch { openFile(context, m) }
-                    m.mediaState == MessageEntity.MEDIA_FAILED -> onRetry()
+                    m.mediaState == MessageEntity.MEDIA_FAILED || m.mediaState == MessageEntity.MEDIA_GONE -> onRetry()
                 }
             }
             .padding(10.dp),
@@ -368,7 +410,7 @@ private fun FileContent(m: MessageEntity, fg: Color, onRetry: () -> Unit) {
             )
             Text(
                 when (m.mediaState) {
-                    MessageEntity.MEDIA_GONE -> "Expired on the relay"
+                    MessageEntity.MEDIA_GONE -> goneText(m)
                     MessageEntity.MEDIA_FAILED -> "Not sent. Tap to retry"
                     MessageEntity.MEDIA_UPLOADING -> "Sending · " + humanSize(m.mediaSize)
                     MessageEntity.MEDIA_DOWNLOADING -> "Downloading · " + humanSize(m.mediaSize)

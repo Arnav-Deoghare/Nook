@@ -45,6 +45,8 @@ class SettingsStore(context: Context) {
     private val _quietStart = int(QUIET_START, 22 * 60)
     private val _quietEnd = int(QUIET_END, 7 * 60)
     private val _lastUpdateCheck = long(LAST_UPDATE_CHECK, 0L)
+    private val _lastBackup = long(LAST_BACKUP, 0L)
+    private val _backupReminded = long(BACKUP_REMINDED, 0L)
     private val _keyChangeUnchecked = bool(KEY_CHANGE_UNCHECKED, false)
     private val _myInstagram = str(MY_INSTAGRAM, "")
     private val _peerInstagram = str(PEER_INSTAGRAM, "")
@@ -92,13 +94,17 @@ class SettingsStore(context: Context) {
     /** Notifications are silent until this time (epoch millis). [MUTE_ALWAYS] means until turned off. */
     val muteUntil: StateFlow<Long> = _muteUntil
 
-    /** Message notifications aren't shown at all until this time (the chat header's lock). */
+    /** Message notifications aren't shown at all until this time (the chat header's bell). */
     val hideUntil: StateFlow<Long> = _hideUntil
     val quietHours: StateFlow<Boolean> = _quietHours
     /** Minutes after midnight. */
     val quietStart: StateFlow<Int> = _quietStart
     val quietEnd: StateFlow<Int> = _quietEnd
     val lastUpdateCheck: StateFlow<Long> = _lastUpdateCheck
+    /** When a backup was last saved from this phone (epoch millis), or 0. */
+    val lastBackup: StateFlow<Long> = _lastBackup
+    /** When the reminder to back up was last dismissed. */
+    val backupReminded: StateFlow<Long> = _backupReminded
     /** Their key changed when pairing again and nobody has confirmed comparing the new safety code yet. */
     val keyChangeUnchecked: StateFlow<Boolean> = _keyChangeUnchecked
     /** Your Instagram username (without @), sent to the other phone with your profile photo. */
@@ -137,6 +143,9 @@ class SettingsStore(context: Context) {
     fun setThemeDirty(v: Boolean) { _themeDirty.value = v; prefs.edit().putBoolean(THEME_DIRTY, v).apply() }
     fun setThemeAt(v: Long) { _themeAt.value = v; prefs.edit().putLong(THEME_AT, v).apply() }
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
+
+    fun setLastBackup(v: Long) { _lastBackup.value = v; prefs.edit().putLong(LAST_BACKUP, v).apply() }
+    fun setBackupReminded(v: Long) { _backupReminded.value = v; prefs.edit().putLong(BACKUP_REMINDED, v).apply() }
 
     fun setTone(v: String) {
         val next = _toneVersion.value + 1
@@ -181,6 +190,11 @@ class SettingsStore(context: Context) {
         _laptopConfirmed.value = key
         prefs.edit().putString(LAPTOP_CONFIRMED, key).apply()
     }
+
+    /** The pairing (its pairedAt) in which their Nook confirms messages from the main relay, or 0. */
+    var relayConfirmedFor: Long
+        get() = prefs.getLong(RELAY_CONFIRMED_FOR, 0L)
+        set(v) = prefs.edit().putLong(RELAY_CONFIRMED_FOR, v).apply()
 
     /** [laptopKey] of the setup this phone last told the other phone about. */
     var laptopTold: String
@@ -259,6 +273,9 @@ class SettingsStore(context: Context) {
         private const val LAPTOP_CONFIRMED = "laptop_confirmed"
         private const val LAPTOP_TOLD = "laptop_told"
         private const val LAPTOP_CURSOR = "laptop_cursor"
+        private const val RELAY_CONFIRMED_FOR = "relay_confirmed_for"
+        private const val LAST_BACKUP = "last_backup"
+        private const val BACKUP_REMINDED = "backup_reminded"
         private const val ASKED_BATTERY = "asked_battery"
         private const val INTRO_SEEN = "intro_seen"
         private const val ACCENT = "accent"
@@ -290,6 +307,6 @@ class SettingsStore(context: Context) {
             s = s.removePrefix("@").trim().trimEnd('/')
             return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
         }
-        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR)
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR, LAST_BACKUP, BACKUP_REMINDED)
     }
 }

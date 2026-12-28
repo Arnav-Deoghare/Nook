@@ -152,7 +152,7 @@ fun Bubble(
     actions: BubbleActions,
     /** Shared by every bubble: how far the chat is swiped left to show times (0 or negative, px). */
     reveal: Animatable<Float, AnimationVector1D>,
-    /** "Seen", "Sent"… under my newest message; null elsewhere. */
+    /** "Seen", "Delivered", "Sent"… under my newest message; null elsewhere. */
     status: String? = null,
     /** The reaction bar, shown above this bubble while it's the only one selected. */
     reactionBar: (@Composable () -> Unit)? = null,
@@ -1052,6 +1052,7 @@ fun linkify(text: String, color: Color): AnnotatedString = buildAnnotatedString 
 fun statusLabel(status: Int): String = when (status) {
     MessageEntity.PENDING -> "Sending…"
     MessageEntity.SEEN -> "Seen"
+    MessageEntity.DELIVERED -> "Delivered"
     MessageEntity.SCHEDULED -> "Scheduled"
     else -> "Sent"
 }
