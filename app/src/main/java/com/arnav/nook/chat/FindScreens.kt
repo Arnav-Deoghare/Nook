@@ -1,7 +1,5 @@
 package com.arnav.nook.chat
 
-import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -334,12 +332,7 @@ fun SharedTabs(messages: List<MessageEntity>, peerName: String, onOpenMedia: (Me
                                 title = url.removePrefix("https://").removePrefix("http://").removePrefix("www."),
                                 subtitle = (if (m.outgoing) "You" else peerName) + ", " + Format.day(m.sentAt),
                                 onClick = {
-                                    val full = if (url.startsWith("http", ignoreCase = true)) url else "https://$url"
-                                    try {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(full)))
-                                    } catch (e: Exception) {
-                                        Toast.makeText(context, "No app can open this link", Toast.LENGTH_SHORT).show()
-                                    }
+                                    openLink(context, if (url.startsWith("http", ignoreCase = true)) url else "https://$url")
                                 },
                             )
                         }
@@ -491,7 +484,7 @@ private fun findLinks(text: String): List<String> {
     val out = ArrayList<String>()
     val m = android.util.Patterns.WEB_URL.matcher(text)
     while (m.find()) {
-        val s = m.group()
+        val s = text.substring(m.start(), webLinkEnd(text, m.start(), m.end()))
         val before = if (m.start() > 0) text[m.start() - 1] else ' '
         if (before == '@') continue
         if (s.startsWith("http", ignoreCase = true) || s.contains('/') || s.startsWith("www.", ignoreCase = true)) out += s

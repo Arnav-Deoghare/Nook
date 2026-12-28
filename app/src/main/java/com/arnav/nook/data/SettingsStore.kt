@@ -154,6 +154,9 @@ class SettingsStore(context: Context) {
     fun setMyPet(v: Int) { _myPet.value = v; prefs.edit().putInt(MY_PET, v).apply() }
     fun setPeerPet(v: Int) { _peerPet.value = v; prefs.edit().putInt(PEER_PET, v).apply() }
     fun setPetDirty(v: Boolean) { _petDirty.value = v; prefs.edit().putBoolean(PET_DIRTY, v).apply() }
+    /** The update you chose to install, until it's in, as [com.arnav.nook.transport.Updater] wrote it. */
+    fun pendingUpdate(): String? = prefs.getString(PENDING_UPDATE, null)
+    fun setPendingUpdate(v: String?) = prefs.edit().putString(PENDING_UPDATE, v).apply()
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
 
     fun setLastBackup(v: Long) { _lastBackup.value = v; prefs.edit().putLong(LAST_BACKUP, v).apply() }
@@ -302,6 +305,7 @@ class SettingsStore(context: Context) {
         private const val QUIET_START = "quiet_start"
         private const val QUIET_END = "quiet_end"
         private const val LAST_UPDATE_CHECK = "last_update_check"
+        private const val PENDING_UPDATE = "pending_update"
         private const val RESTORE_PENDING = "restore_pending"
         private const val KEY_CHANGE_UNCHECKED = "key_change_unchecked"
         private const val MY_INSTAGRAM = "my_instagram"
@@ -323,6 +327,6 @@ class SettingsStore(context: Context) {
             s = s.removePrefix("@").trim().trimEnd('/')
             return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
         }
-        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, PET_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR, LAST_BACKUP, BACKUP_REMINDED)
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, PENDING_UPDATE, RESTORE_PENDING, THEME_DIRTY, PET_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR, LAST_BACKUP, BACKUP_REMINDED)
     }
 }

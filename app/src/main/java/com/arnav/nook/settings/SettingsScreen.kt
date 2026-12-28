@@ -118,11 +118,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import com.arnav.nook.CrashLog
 import com.arnav.nook.MainActivity
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.ChatRepository
@@ -172,7 +174,6 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     val wallpaper by s.wallpaper.collectAsState()
     val bubbleStyle by s.bubbleStyle.collectAsState()
     val myPet by s.myPet.collectAsState()
-    val peerPet by s.peerPet.collectAsState()
     val tone by s.tone.collectAsState()
     val muteUntil by s.muteUntil.collectAsState()
     val quietHours by s.quietHours.collectAsState()
@@ -246,6 +247,8 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var testBuildPrompt by remember { mutableStateOf(false) }
+    var crashes by remember { mutableStateOf(CrashLog.entries(context)) }
+    var reportDialog by remember { mutableStateOf(false) }
 
     // Backup: ask for a passphrase, then where to save, then write it on the app's own scope.
     val backupRunning by container.backupRunning.collectAsState()
@@ -611,6 +614,10 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                         icon = NookIcons.Update,
                         title = when (val u = update) {
                             is Updater.State.Available -> if (u.prerelease) "Test build ${u.version}" else "Update to ${u.version}"
+                            is Updater.State.Downloading -> "Updating to ${u.version}"
+                            is Updater.State.Ready -> "Install ${u.version} now"
+                            is Updater.State.Installing -> "Installing ${u.version}…"
+                            is Updater.State.Failed -> if (u.retry != null) "Try updating again" else "Check for updates"
                             else -> "Check for updates"
                         },
                         subtitle = when (val u = update) {
@@ -618,25 +625,42 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                             Updater.State.UpToDate -> "You're on the latest version (${updater.currentVersion})"
                             is Updater.State.Available ->
                                 if (u.sizeBytes > 0) "%.1f MB".format(u.sizeBytes / 1_000_000.0) else null
-                            is Updater.State.Downloading -> "Downloading… ${u.percent}%"
+                            is Updater.State.Downloading -> "Downloading… ${u.percent}%. You can leave Nook."
+                            is Updater.State.Ready -> if (updater.canInstall()) "Downloaded" else "Tap to let Nook install it"
+                            is Updater.State.Installing -> null
                             is Updater.State.Failed -> u.reason
                             else -> "Version ${updater.currentVersion}"
                         },
                         warn = update is Updater.State.Available,
                         onClick = {
                             scope.launch {
-                                when (update) {
-                                    is Updater.State.Available -> updater.downloadAndInstall(context)
-                                    Updater.State.Checking, is Updater.State.Downloading -> Unit
+                                when (val u = update) {
+                                    is Updater.State.Available -> updater.start(u)
+                                    is Updater.State.Ready -> updater.installNow()
+                                    Updater.State.Checking, is Updater.State.Downloading, is Updater.State.Installing -> Unit
                                     else -> {
-                                        val found = updater.check(includeTestBuilds = true)
-                                        if (found is Updater.State.Available && found.prerelease) testBuildPrompt = true
+                                        val retry = (u as? Updater.State.Failed)?.retry
+                                        if (retry != null) {
+                                            updater.start(retry)
+                                        } else {
+                                            val found = updater.check(includeTestBuilds = true)
+                                            if (found is Updater.State.Available && found.prerelease) testBuildPrompt = true
+                                        }
                                     }
                                 }
                             }
                         },
                     )
                 }
+                Item(
+                    icon = NookIcons.FileOutline,
+                    title = "Report a problem",
+                    subtitle = when (crashes.size) {
+                        0 -> "No crashes recorded"
+                        1 -> "1 crash recorded"
+                        else -> "${crashes.size} crashes recorded"
+                    },
+                ) { reportDialog = true }
                 var taps by remember { mutableIntStateOf(0) }
                 Row(
                     Modifier
@@ -696,18 +720,7 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
             Group("Chat pets") {
                 SectionLabel(NookIcons.StickerOutline, "Your pet", PetNames.getOrNull(myPet).orEmpty())
                 PetPicker(selected = myPet, onPick = { s.setMyPet(it); container.petChanged() })
-                Text(
-                    when {
-                        peerPet == SettingsStore.PET_UNKNOWN ->
-                            "You each pick one, and both show on both phones. ${peer.name}'s phone needs this version of Nook too."
-                        peerPet > 0 && peerPet < PetNames.size -> "${peer.name} has a ${PetNames[peerPet].lowercase()}. Both show on both phones."
-                        peerPet == 0 -> "${peer.name} hasn't picked one yet. Both show on both phones."
-                        else -> "${peer.name} has a pet that needs a newer Nook on this phone."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-                )
+                Spacer(Modifier.height(4.dp))
             }
             Spacer(Modifier.height(32.dp))
             }
@@ -744,12 +757,23 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 confirmButton = {
                     TextButton(onClick = {
                         testBuildPrompt = false
-                        scope.launch { container.updater.downloadAndInstall(context) }
+                        container.updater.start(u)
                     }) { Text("Update") }
                 },
                 dismissButton = { TextButton(onClick = { testBuildPrompt = false }) { Text("Not now") } },
             )
         }
+    }
+
+    if (reportDialog) {
+        ReportDialog(
+            report = CrashLog.report(crashes),
+            onClear = if (crashes.isEmpty()) null else ({
+                CrashLog.clear(context)
+                crashes = emptyList()
+            }),
+            onClose = { reportDialog = false },
+        )
     }
 
     if (autoDeletePicker) {
@@ -972,6 +996,47 @@ private fun BackupDialog(onCancel: () -> Unit, onConfirm: (CharArray) -> Unit) {
     )
 }
 
+/** Shows exactly what would be shared. Nothing leaves the phone until Share is tapped and an app is picked. */
+@Composable
+private fun ReportDialog(report: String, onClear: (() -> Unit)?, onClose: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Report a problem") },
+        text = {
+            Column {
+                Text(
+                    "This is only on your phone. Nook never sends it by itself. Read it through, then share it if you want to.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    report,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .verticalScroll(rememberScrollState())
+                        .padding(12.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report)
+                context.startActivity(Intent.createChooser(send, "Share report"))
+            }) { Text("Share") }
+        },
+        dismissButton = {
+            if (onClear != null) TextButton(onClick = onClear) { Text("Clear") }
+            TextButton(onClick = onClose) { Text("Close") }
+        },
+    )
+}
+
 @Composable
 private fun ProfileCard(peer: PeerEntity) {
     Column(
@@ -1127,37 +1192,41 @@ private fun SectionLabel(icon: ImageVector, title: String, value: String) {
     }
 }
 
-/** A row of accent colour swatches. */
+/** Rows of accent colour swatches. */
 @Composable
 private fun AccentPicker(selected: Int, dark: Boolean, onPick: (Int) -> Unit) {
     val haptics = LocalHapticFeedback.current
-    Row(
+    Column(
         Modifier
             .fillMaxWidth()
             .padding(start = 66.dp, end = 12.dp, top = 4.dp, bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for ((i, a) in Accents.withIndex()) {
-            val chosen = i == selected
-            Box(
-                Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(accentSwatch(i, dark))
-                    .border(
-                        width = if (chosen) 3.dp else 0.dp,
-                        color = if (chosen) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                        shape = CircleShape,
-                    )
-                    .selectable(selected = chosen, role = Role.RadioButton) {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onPick(i)
+        for (row in Accents.indices.chunked(6)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (i in row) {
+                    val chosen = i == selected
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(accentSwatch(i, dark))
+                            .border(
+                                width = if (chosen) 3.dp else 0.dp,
+                                color = if (chosen) MaterialTheme.colorScheme.onSurface else Color.Transparent,
+                                shape = CircleShape,
+                            )
+                            .selectable(selected = chosen, role = Role.RadioButton) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onPick(i)
+                            }
+                            .semantics { contentDescription = Accents[i].name },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (chosen) {
+                            Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
+                        }
                     }
-                    .semantics { contentDescription = a.name },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (chosen) {
-                    Icon(Icons.Filled.Check, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(18.dp))
                 }
             }
         }

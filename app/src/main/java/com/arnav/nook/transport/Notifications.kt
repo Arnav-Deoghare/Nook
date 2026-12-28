@@ -13,6 +13,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -35,9 +36,20 @@ import com.arnav.nook.ui.theme.accentArgb
 object Notifications {
     private const val CHANNEL_RELAY = "relay"
     private const val CHANNEL_MESSAGES = "messages"
+    private const val CHANNEL_UPDATES = "updates"
     const val RELAY_ID = 1
     private const val MESSAGE_ID = 2
     private const val REACTION_ID = 3
+    private const val UPDATE_ID = 4
+    private const val CALL_ID = 5
+    private const val MISSED_CALL_ID = 6
+
+    /** Calls ring as long as the notification shows. A new id is needed to change its sound or vibration. */
+    private const val CHANNEL_CALLS = "calls_1"
+    private const val CHANNEL_ON_CALL = "on_call"
+    const val ACTION_ANSWER = "com.arnav.nook.action.ANSWER"
+    /** The id of the call an intent is about. */
+    const val EXTRA_CALL = "call"
 
     /** The chat's shortcut: long-press the app icon, the share sheet's people row, and conversation notifications. */
     private const val SHORTCUT_ID = "chat"
@@ -79,6 +91,32 @@ object Notifications {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_RELAY, "Background connection", NotificationManager.IMPORTANCE_MIN).apply {
                 description = "Required by Android to keep receiving messages without Google push. You can hide it."
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_UPDATES, "App updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "An update you started: how far it is, and when it needs you."
+                setShowBadge(false)
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_CALLS, "Incoming calls", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Rings with the phone's ringtone."
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                vibrationPattern = longArrayOf(0, 700, 600, 700, 1000)
+                setSound(
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE),
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build(),
+                )
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ON_CALL, "Current call", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shows while you're on a call, with a button to hang up."
                 setShowBadge(false)
             }
         )
@@ -325,6 +363,105 @@ object Notifications {
                 .build(),
         )
     }
+
+    /** How far the download of a Nook update is. Silent. */
+    fun updateProgress(context: Context, version: String, percent: Int) = post(
+        context, UPDATE_ID,
+        NotificationCompat.Builder(context, CHANNEL_UPDATES)
+            .setSmallIcon(R.drawable.ic_stat_nook)
+            .setContentTitle("Downloading Nook $version")
+            .setProgress(100, percent, false)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openApp(context))
+            .build(),
+    )
+
+    /** An update needs you, or is done. Takes the progress notification's place. */
+    fun update(context: Context, title: String, text: String, silent: Boolean = false) = post(
+        context, UPDATE_ID,
+        NotificationCompat.Builder(context, CHANNEL_UPDATES)
+            .setSmallIcon(R.drawable.ic_stat_nook)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setSilent(silent || context.appContainer.settings.isQuietNow())
+            .setContentIntent(openApp(context))
+            .build(),
+    )
+
+    fun cancelUpdate(context: Context) = NotificationManagerCompat.from(context).cancel(UPDATE_ID)
+
+    // ---------------------------------------------------------------- calls
+
+    /** Opens the call [id], and answers it with [ACTION_ANSWER]. */
+    private fun openCall(context: Context, id: String, action: String, request: Int): PendingIntent =
+        PendingIntent.getActivity(
+            context, request,
+            Intent(context, MainActivity::class.java)
+                .setAction(action)
+                .putExtra(EXTRA_CALL, id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+    /** The notification that goes with [call]: ringing, on a call, or none. */
+    fun call(context: Context, call: CallState?, peerName: String) {
+        if (call == null || call.phase == CallState.Phase.ENDED) {
+            NotificationManagerCompat.from(context).cancel(CALL_ID)
+            return
+        }
+        val settings = context.appContainer.settings
+        val ringing = call.phase == CallState.Phase.INCOMING
+        val hangUp = PendingIntent.getBroadcast(
+            context, 11,
+            Intent(context, NotificationActionReceiver::class.java)
+                .setAction(NotificationActionReceiver.ACTION_HANG_UP)
+                .putExtra(EXTRA_CALL, call.id),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val open = openCall(context, call.id, Intent.ACTION_VIEW, 12)
+        val builder = NotificationCompat.Builder(context, if (ringing) CHANNEL_CALLS else CHANNEL_ON_CALL)
+            .setSmallIcon(R.drawable.ic_stat_nook)
+            .setContentTitle(peerName)
+            .setContentText(if (ringing) (if (call.video) "Video call" else "Voice call") else "On a call")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setContentIntent(open)
+            .setOngoing(true)
+        if (!ringing) {
+            post(context, CALL_ID, builder.setSilent(true).addAction(R.drawable.ic_stat_nook, "Hang up", hangUp).build())
+            return
+        }
+        val quiet = settings.isQuietNow() || settings.hideUntil.value > System.currentTimeMillis()
+        val n = builder
+            .setStyle(
+                NotificationCompat.CallStyle.forIncomingCall(
+                    peerPerson(context, peerName), hangUp, openCall(context, call.id, ACTION_ANSWER, 13),
+                ).setIsVideo(call.video)
+            )
+            // Turns the screen on and shows the call there; with the phone in use it stays a banner.
+            .setFullScreenIntent(open, true)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setTimeoutAfter(60_000L)
+            .setSilent(quiet)
+            .build()
+        // Repeats the ringtone and vibration until it's answered.
+        if (!quiet) n.flags = n.flags or Notification.FLAG_INSISTENT
+        post(context, CALL_ID, n)
+    }
+
+    fun missedCall(context: Context, peerName: String, video: Boolean) = post(
+        context, MISSED_CALL_ID,
+        NotificationCompat.Builder(context, channelId(Kind.TEXT, context.appContainer.settings))
+            .setSmallIcon(R.drawable.ic_stat_nook)
+            .setContentTitle(peerName)
+            .setContentText(if (video) "Missed video call" else "Missed voice call")
+            .setCategory(NotificationCompat.CATEGORY_MISSED_CALL)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setContentIntent(openApp(context))
+            .build(),
+    )
 
     fun cancelMessages(context: Context) {
         val nm = NotificationManagerCompat.from(context)

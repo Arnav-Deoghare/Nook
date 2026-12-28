@@ -14,7 +14,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
@@ -46,6 +49,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,6 +71,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -421,13 +426,13 @@ fun Bubble(
                             // Whatever the sender wrote with the link goes in a bubble of its own below,
                             // as Instagram does.
                             if (reel.caption.isNotBlank()) {
-                                val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
-                                val text = remember(reel.caption, linkColor) { linkify(reel.caption, linkColor) }
                                 Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text,
-                                    color = fg,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                LinkedText(
+                                    reel.caption,
+                                    mine = mine,
+                                    fg = fg,
+                                    selectionMode = selectionMode,
+                                    onSelect = { actions.onToggleSelect(m) },
                                     modifier = Modifier
                                         .bubbleBg(shape)
                                         .padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp),
@@ -441,21 +446,21 @@ fun Bubble(
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                         } else if (!m.hasMedia || m.body.isNotBlank()) {
-                            val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
-                            val text = remember(m.body, linkColor) { linkify(m.body, linkColor) }
-                            if (bareMedia) {
+                            LinkedText(
+                                m.body,
+                                mine = mine,
+                                fg = fg,
+                                selectionMode = selectionMode,
+                                onSelect = { actions.onToggleSelect(m) },
                                 // The caption under an edge-to-edge photo or video, in a bubble of its own.
-                                Text(
-                                    text,
-                                    color = fg,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    modifier = Modifier
+                                modifier = if (bareMedia) {
+                                    Modifier
                                         .bubbleBg(shape)
-                                        .padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp),
-                                )
-                            } else {
-                                Text(text, color = fg, style = MaterialTheme.typography.bodyLarge)
-                            }
+                                        .padding(start = padStart, end = padEnd, top = 9.dp, bottom = 9.dp)
+                                } else {
+                                    Modifier
+                                },
+                            )
                         }
                     }
                     // No time in the bubble (swipe left for it); only small marks when there's something to say.
@@ -1022,19 +1027,95 @@ private fun ReelCard(
     }
 }
 
-/** Makes web links, email addresses and phone numbers in a message tappable. */
-fun linkify(text: String, color: Color): AnnotatedString = buildAnnotatedString {
+/**
+ * A message's text with its links tappable. The links take touches before the bubble does, so
+ * this passes on what the bubble would have done: a long-press selects the message, and while
+ * selecting, a tap on a link selects too instead of opening it.
+ */
+@Composable
+private fun LinkedText(
+    body: String,
+    mine: Boolean,
+    fg: Color,
+    selectionMode: Boolean,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val linkColor = if (mine) fg else MaterialTheme.colorScheme.primary
+    val selecting by rememberUpdatedState(selectionMode)
+    val select by rememberUpdatedState(onSelect)
+    val text = remember(body, linkColor) {
+        linkify(body, linkColor) { url -> if (selecting) select() else openLink(context, url) }
+    }
+    Text(
+        text,
+        color = fg,
+        style = MaterialTheme.typography.bodyLarge,
+        modifier = modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                // Only a link has taken the touch by now; anywhere else the bubble handles it.
+                if (!down.isConsumed) return@awaitEachGesture
+                val ended = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                    waitForUpOrCancellation(PointerEventPass.Initial)
+                    true
+                }
+                if (ended == null) {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    select()
+                    // Keep the rest of the touch from the link, so letting go doesn't open it.
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                }
+            }
+        },
+    )
+}
+
+/** Opens a link from a message in the browser (or the mail or phone app). */
+fun openLink(context: android.content.Context, url: String) {
+    try {
+        // Android only recognises lower-case "https", and keyboards like to start with a capital.
+        val uri = android.net.Uri.parse(url).normalizeScheme()
+        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri))
+    } catch (e: Exception) {
+        android.widget.Toast.makeText(context, "No app can open this link", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
+/**
+ * Where a web link found at [start] until [end] really ends: without the full stop or bracket of the
+ * sentence around it, but with a closing bracket that is its own, as in ".../Foo_(bar)".
+ */
+fun webLinkEnd(text: String, start: Int, end: Int): Int {
+    var e = end
+    fun open() = text.substring(start, e).let { s -> s.count { it == '(' } - s.count { it == ')' } }
+    if (e < text.length && text[e] == ')' && open() > 0) e++
+    while (e > start + 1 && (text[e - 1] in ".,;:!?'\"" || (text[e - 1] == ')' && open() < 0))) e--
+    return e
+}
+
+/**
+ * Makes web links, email addresses and phone numbers in a message tappable. Only how the text is
+ * drawn changes: the message itself is sent and stored exactly as it was typed.
+ */
+fun linkify(text: String, color: Color, onOpen: (String) -> Unit): AnnotatedString = buildAnnotatedString {
     append(text)
     val style = TextLinkStyles(SpanStyle(color = color, textDecoration = TextDecoration.Underline))
     val taken = ArrayList<IntRange>()
     fun add(pattern: java.util.regex.Pattern, toUrl: (String) -> String?) {
         val m = pattern.matcher(text)
         while (m.find()) {
-            val range = m.start() until m.end()
+            val end = if (pattern === android.util.Patterns.WEB_URL) webLinkEnd(text, m.start(), m.end()) else m.end()
+            val range = m.start() until end
             if (taken.any { it.first < range.last + 1 && range.first < it.last + 1 }) continue
-            val url = toUrl(m.group()) ?: continue
+            val url = toUrl(text.substring(m.start(), end)) ?: continue
             taken += range
-            addLink(LinkAnnotation.Url(url, style), m.start(), m.end())
+            addLink(LinkAnnotation.Url(url, style) { onOpen(url) }, m.start(), end)
         }
     }
     add(android.util.Patterns.EMAIL_ADDRESS) { "mailto:$it" }

@@ -293,6 +293,9 @@ fun ChatScreen(
     val statusFor = remember(messages) {
         messages.lastOrNull { !it.system }?.takeIf { it.outgoing && !it.deleted }
     }
+    // The pets notice when either of these moves on.
+    val lastReceivedAt = remember(messages) { messages.lastOrNull { !it.system && !it.outgoing }?.localAt ?: 0L }
+    val lastSentAt = remember(messages) { messages.lastOrNull { !it.system && it.outgoing }?.localAt ?: 0L }
     // Swiping the chat left slides every message over to show its time.
     val reveal = remember { Animatable(0f) }
     val listState = rememberLazyListState()
@@ -492,6 +495,9 @@ fun ChatScreen(
     val recLevel by recorder.level.collectAsState()
     var recording by remember { mutableStateOf(false) }
     var recLocked by remember { mutableStateOf(false) }
+    val laptopSetup by container.settings.laptop.collectAsState()
+    val call by container.calls.state.collectAsState()
+    val startCall = rememberCallStarter()
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         Toast.makeText(
             context,
@@ -664,6 +670,10 @@ fun ChatScreen(
                         onOpenShared = { sharedOpen = true },
                         onSettings = onOpenSettings,
                         muted = muted,
+                        onCall = if (laptopSetup.isSet) ({ video ->
+                            // Already on a call: back to it.
+                            if (call != null) container.calls.minimized.value = false else startCall(video)
+                        }) else null,
                         onToggleMute = {
                             if (muted) {
                                 container.settings.setHideUntil(0L)
@@ -678,6 +688,7 @@ fun ChatScreen(
                     )
                 }
             }
+            call?.let { c -> OngoingCallStrip(c, onOpen = { container.calls.minimized.value = false }) }
             OfflineStrip(
                 visible = showOffline && selectedIds.isEmpty(),
                 text = if (connection == Connection.CONNECTING) "Connecting to the relay…" else "No connection. Messages will send when you're back online.",
@@ -695,22 +706,42 @@ fun ChatScreen(
             val updateDismissed by container.updater.bannerDismissed.collectAsState()
             AnimatedVisibility(
                 // Stable updates only: test builds are offered in Settings, never here.
-                visible = ((update as? Updater.State.Available)?.prerelease == false ||
-                    (update as? Updater.State.Downloading)?.prerelease == false) &&
-                    !updateDismissed && selectedIds.isEmpty(),
+                visible = when (val u = update) {
+                    is Updater.State.Available -> !u.prerelease
+                    is Updater.State.Downloading -> !u.prerelease
+                    is Updater.State.Ready -> !u.prerelease
+                    is Updater.State.Failed -> u.retry?.prerelease == false
+                    else -> false
+                } && !updateDismissed && selectedIds.isEmpty(),
             ) {
                 val u = update
                 Banner(
                     text = when (u) {
                         is Updater.State.Available -> "Nook ${u.version} is available."
-                        is Updater.State.Downloading -> "Downloading Nook ${u.version}… ${u.percent}%"
+                        is Updater.State.Downloading -> "Downloading Nook ${u.version}… ${u.percent}%. You can leave Nook."
+                        is Updater.State.Ready -> when {
+                            !container.updater.canInstall() -> "Nook ${u.version} is downloaded. Android needs you to allow Nook to install it."
+                            Build.VERSION.SDK_INT < 31 -> "Nook ${u.version} is downloaded."
+                            else -> "Nook ${u.version} is downloaded. It installs once you leave Nook."
+                        }
+                        is Updater.State.Failed -> "Nook didn't update. ${u.reason}."
                         else -> ""
                     },
-                    action = if (u is Updater.State.Downloading) "Downloading…" else "Update",
-                    onAction = {
-                        if (u is Updater.State.Available) scope.launch { container.updater.downloadAndInstall(context) }
+                    action = when (u) {
+                        is Updater.State.Ready -> if (container.updater.canInstall()) "Install now" else "Allow"
+                        is Updater.State.Failed -> "Try again"
+                        is Updater.State.Downloading -> "Hide"
+                        else -> "Update"
                     },
-                    onDismiss = { container.updater.bannerDismissed.value = true },
+                    onAction = {
+                        when (u) {
+                            is Updater.State.Available -> container.updater.start(u)
+                            is Updater.State.Ready -> container.updater.installNow()
+                            is Updater.State.Failed -> u.retry?.let { container.updater.start(it) }
+                            else -> container.updater.bannerDismissed.value = true
+                        }
+                    },
+                    onDismiss = if (u is Updater.State.Downloading) null else ({ container.updater.bannerDismissed.value = true }),
                 )
             }
             // A month without a backup: a reminder, which "Not now" puts off for another month.
@@ -834,7 +865,14 @@ fun ChatScreen(
                     }
                 }
 
-                PetStrip(mine = myPet, theirs = peerPet, modifier = Modifier.align(Alignment.BottomCenter))
+                PetStrip(
+                    mine = myPet,
+                    theirs = peerPet,
+                    ready = loaded,
+                    receivedAt = lastReceivedAt,
+                    sentAt = lastSentAt,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
 
                 // Floating date while scrolling.
                 val day = floatingDay

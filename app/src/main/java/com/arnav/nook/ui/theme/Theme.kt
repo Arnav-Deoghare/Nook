@@ -77,6 +77,7 @@ internal class AccentTones(val primary: Long, val onPrimary: Long, val container
 /**
  * Accent colour presets. The warm neutrals (backgrounds, surfaces, text) stay the same; only the
  * accent changes. Every pair here meets WCAG AA contrast for text in both themes.
+ * The place in this list is what gets saved and sent to the other phone, so only add at the end.
  */
 class Accent internal constructor(val name: String, internal val dark: AccentTones, internal val light: AccentTones)
 
@@ -89,6 +90,22 @@ val Accents: List<Accent> = listOf(
     Accent("Violet", AccentTones(0xFFCDBDFF, 0xFF34245F, 0xFF4B3A78, 0xFFE8DDFF), AccentTones(0xFF63559A, 0xFFFFFFFF, 0xFFE8DDFF, 0xFF1F1050)),
     Accent("Sage", AccentTones(0xFFA8D38C, 0xFF173806, 0xFF2D4F1D, 0xFFC4F0A6), AccentTones(0xFF3E6A2B, 0xFFFFFFFF, 0xFFBFEFA4, 0xFF0B2000)),
     Accent("Graphite", AccentTones(0xFFC8C6C0, 0xFF30302C, 0xFF474641, 0xFFE5E2DB), AccentTones(0xFF5D5E59, 0xFFFFFFFF, 0xFFE3E2DC, 0xFF1B1C18)),
+    Accent("Crimson", AccentTones(0xFFFF7D81, 0xFF460911, 0xFF6E282B, 0xFFFEDBDA), AccentTones(0xFFBA022F, 0xFFFFFFFF, 0xFFFFD6D5, 0xFF37040A)),
+    Accent("Tangerine", AccentTones(0xFFFF9A5F, 0xFF3D1800, 0xFF6B2F01, 0xFFFEDDCB), AccentTones(0xFFA44C03, 0xFFFFFFFF, 0xFFFED8C4, 0xFF2F1100)),
+    Accent("Gold", AccentTones(0xFFFACB39, 0xFF2E2201, 0xFF524003, 0xFFF1E4BF), AccentTones(0xFF7D6201, 0xFFFFFFFF, 0xFFF1E0B4, 0xFF221901)),
+    Accent("Olive", AccentTones(0xFFBFC566, 0xFF252600, 0xFF444600, 0xFFE5E9C3), AccentTones(0xFF575A04, 0xFFFFFFFF, 0xFFE2E6B8, 0xFF1B1D00)),
+    Accent("Lime", AccentTones(0xFFB3EE55, 0xFF1A2A00, 0xFF334B02, 0xFFDBECC8), AccentTones(0xFF4D7002, 0xFFFFFFFF, 0xFFD6EABF, 0xFF131F00)),
+    Accent("Emerald", AccentTones(0xFF4ADD8C, 0xFF002D16, 0xFF00502B, 0xFFCBEFD6), AccentTones(0xFF037441, 0xFFFFFFFF, 0xFFC3EED0, 0xFF00220F)),
+    Accent("Pine", AccentTones(0xFF99F4D1, 0xFF012C1F, 0xFF024F3A, 0xFFC5F0DE), AccentTones(0xFF02553F, 0xFFFFFFFF, 0xFFBBEFDA, 0xFF002117)),
+    Accent("Lagoon", AccentTones(0xFF59DFF8, 0xFF022930, 0xFF014B57, 0xFFBFEEF8), AccentTones(0xFF057080, 0xFFFFFFFF, 0xFFB4EDF9, 0xFF001F25)),
+    Accent("Sky", AccentTones(0xFF72C8FE, 0xFF00273D, 0xFF004869, 0xFFCCE9FE), AccentTones(0xFF006C9D, 0xFFFFFFFF, 0xFFC5E7FE, 0xFF001D2E)),
+    Accent("Cobalt", AccentTones(0xFF72A3FE, 0xFF09214F, 0xFF234077, 0xFFD7E5FF), AccentTones(0xFF024DD6, 0xFFFFFFFF, 0xFFD2E2FE, 0xFF05173F)),
+    Accent("Indigo", AccentTones(0xFF8D90FF, 0xFF1D1B4E, 0xFF393A76, 0xFFDFE2FE), AccentTones(0xFF3C2AA9, 0xFFFFFFFF, 0xFFDBDFFF, 0xFF15133E)),
+    Accent("Grape", AccentTones(0xFFC598FF, 0xFF2D1547, 0xFF4D336D, 0xFFEADEFF), AccentTones(0xFF7F2EC7, 0xFFFFFFFF, 0xFFE8DAFF, 0xFF230D38)),
+    Accent("Orchid", AccentTones(0xFFF793F5, 0xFF3A0F39, 0xFF5E2C5D, 0xFFF8D9F6), AccentTones(0xFFAA2EAA, 0xFFFFFFFF, 0xFFF8D4F6, 0xFF2D082D)),
+    Accent("Plum", AccentTones(0xFFD688B4, 0xFF400B2E, 0xFF66294E, 0xFFFED8EC), AccentTones(0xFF661B4B, 0xFFFFFFFF, 0xFFFFD3EA, 0xFF320523)),
+    Accent("Cocoa", AccentTones(0xFFC59A84, 0xFF3B1906, 0xFF5C3825, 0xFFFEDDCC), AccentTones(0xFF5A3928, 0xFFFFFFFF, 0xFFFFD8C5, 0xFF2E1102)),
+    Accent("Slate", AccentTones(0xFF9EB4CA, 0xFF142537, 0xFF324457, 0xFFD1E7FF), AccentTones(0xFF3A4F65, 0xFFFFFFFF, 0xFFCBE4FF, 0xFF081C2F)),
 )
 
 private fun accentOf(index: Int): Accent = Accents.getOrElse(index) { Accents[0] }

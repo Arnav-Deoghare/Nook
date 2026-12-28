@@ -2,6 +2,4 @@
 <paths>
     <!-- Only short-lived copies you chose to open or share elsewhere. Cleared when Nook starts. -->
     <cache-path name="open" path="open/" />
-    <!-- A downloaded Nook update, handed to Android's installer. -->
-    <cache-path name="updates" path="updates/" />
 </paths>

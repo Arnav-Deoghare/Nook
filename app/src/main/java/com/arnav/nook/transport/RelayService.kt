@@ -82,6 +82,17 @@ class RelayService : Service() {
                     if (laptop.isSet && peer != null) laptopLoop(peer.inboxTopic, peer.pairedAt)
                 }
         }
+        // Calls: ring or show the call, and let the microphone keep working with the screen off.
+        scope.launch {
+            appContainer.calls.state
+                .distinctUntilChanged { a, b -> a?.id == b?.id && a?.phase == b?.phase }
+                .collect { call ->
+                    // Allowed only while Nook is on the screen, which it is when you call or answer.
+                    if (call?.phase == CallState.Phase.CALLING || call?.phase == CallState.Phase.CONNECTING) useMicrophone(true)
+                    if (call == null || call.phase == CallState.Phase.ENDED) useMicrophone(false)
+                    Notifications.call(this@RelayService, call, appContainer.chat.currentPeer()?.name.orEmpty())
+                }
+        }
         // Keep the persistent notification honest about the connection.
         scope.launch {
             appContainer.connection.collect { state ->
@@ -94,6 +105,27 @@ class RelayService : Service() {
                     }
                 )
             }
+        }
+    }
+
+    private var microphone = false
+
+    /** Adds "microphone" to what this service says it does, or takes it away again after a call. */
+    private fun useMicrophone(on: Boolean) {
+        if (on == microphone || Build.VERSION.SDK_INT < 30) return
+        val type = when {
+            on && Build.VERSION.SDK_INT >= 34 ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            on -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            else -> ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST
+        }
+        try {
+            ServiceCompat.startForeground(this, Notifications.RELAY_ID, Notifications.relay(this, "Private connection active"), type)
+            microphone = on
+        } catch (e: Exception) {
+            // The call still works while Nook is on the screen.
+            Log.w(TAG, "Microphone in the background refused: ${e.javaClass.simpleName}")
         }
     }
 

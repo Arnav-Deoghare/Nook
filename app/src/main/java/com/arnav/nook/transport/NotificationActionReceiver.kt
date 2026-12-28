@@ -7,10 +7,14 @@ import androidx.core.app.RemoteInput
 import com.arnav.nook.appContainer
 import kotlinx.coroutines.launch
 
-/** Handles Reply and Mark as read on the message notification, without opening Nook. */
+/** Handles Reply and Mark as read on the message notification, and Decline and Hang up on a call, without opening Nook. */
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val container = context.appContainer
+        if (intent.action == ACTION_HANG_UP) {
+            container.calls.hangUp(intent.getStringExtra(Notifications.EXTRA_CALL) ?: return)
+            return
+        }
         val pending = goAsync()
         container.appScope.launch {
             try {
@@ -36,6 +40,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_REPLY = "com.arnav.nook.action.REPLY"
         const val ACTION_MARK_READ = "com.arnav.nook.action.MARK_READ"
+        const val ACTION_HANG_UP = "com.arnav.nook.action.HANG_UP"
         const val KEY_REPLY = "reply"
     }
 }

@@ -33,6 +33,7 @@ import com.arnav.nook.util.Format
 import kotlinx.coroutines.Job
 import java.security.SecureRandom
 import com.arnav.nook.transport.RelayService
+import com.arnav.nook.transport.CallManager
 import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.data.Received
 import com.arnav.nook.data.db.hasMedia
@@ -69,6 +70,8 @@ class NookApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // First, so that a crash while Nook starts is recorded too.
+        CrashLog.install(this)
         Format.use24Hour = android.text.format.DateFormat.is24HourFormat(this)
         container = AppContainer(this)
         // Every time Nook comes to the screen, try to go direct with the other phone.
@@ -78,13 +81,103 @@ class NookApplication : Application() {
                     androidx.lifecycle.Lifecycle.Event.ON_START -> {
                         Format.use24Hour = android.text.format.DateFormat.is24HourFormat(this)
                         container.direct.setAppOpen(true)
+                        container.calls.setOnScreen(true)
                         container.laptopWake.trySend(Unit)
+                        container.updater.setOnScreen(true)
                     }
-                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> container.direct.setAppOpen(false)
+                    androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                        container.direct.setAppOpen(false)
+                        container.calls.setOnScreen(false)
+                        container.updater.setOnScreen(false)
+                    }
                     else -> Unit
                 }
             }
         )
+    }
+}
+
+/**
+ * Keeps the last few crashes in a plain text file in Nook's private storage, for Settings > Report a
+ * problem. Nothing is ever sent from here: the file leaves the phone only if you share it yourself.
+ */
+object CrashLog {
+    private const val FILE = "crash-log.txt"
+    private const val KEEP = 5
+    private const val MAX_ENTRY = 4_000
+    private const val MAX_FRAMES = 25
+    private const val MAX_CAUSES = 4
+    private const val SEPARATOR = "\n----------\n"
+
+    // The file isn't encrypted, so anything that could be part of a message, a link or a key stays out.
+    private val ADDRESS = Regex("""\w+://\S+""")
+    private val KEY = Regex("""[A-Za-z0-9+/=_-]{32,}""")
+
+    private fun file(context: Context) = File(context.filesDir, FILE)
+
+    /** Records every uncaught exception, then lets Android close Nook as usual. */
+    fun install(context: Context) {
+        val app = context.applicationContext
+        val next = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                record(app, thread.name, error)
+            } catch (_: Throwable) {
+                // Out of memory or storage: the crash itself must still go through.
+            }
+            next?.uncaughtException(thread, error)
+        }
+    }
+
+    /** The saved crashes, newest first. */
+    @Synchronized
+    fun entries(context: Context): List<String> = try {
+        file(context).readText().split(SEPARATOR).filter { it.isNotBlank() }
+    } catch (e: java.io.IOException) {
+        emptyList()
+    }
+
+    @Synchronized
+    fun clear(context: Context) {
+        file(context).delete()
+    }
+
+    /** What "Report a problem" shows and shares: the app and phone, then the crashes. */
+    fun report(entries: List<String>): String =
+        "Nook ${BuildConfig.VERSION_NAME}\n" +
+            "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}\n\n" +
+            if (entries.isEmpty()) "No crashes recorded." else entries.joinToString(SEPARATOR)
+
+    @Synchronized
+    private fun record(context: Context, thread: String, error: Throwable) {
+        val time = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US).format(java.util.Date())
+        val entry = "$time, Nook ${BuildConfig.VERSION_NAME}, thread $thread\n" + describe(error)
+        val kept = (listOf(entry.take(MAX_ENTRY)) + entries(context)).take(KEEP)
+        // Written beside the old log and swapped in, so dying halfway can't lose the earlier crashes.
+        val fresh = File(context.filesDir, "$FILE.new")
+        fresh.writeText(kept.joinToString(SEPARATOR))
+        fresh.renameTo(file(context))
+    }
+
+    /** A shortened stack trace that keeps the root cause, which a plain cut-off would lose. */
+    private fun describe(error: Throwable): String {
+        val causes = generateSequence(error) { it.cause }.take(20).toList()
+        val shown = if (causes.size <= MAX_CAUSES) causes else causes.take(MAX_CAUSES - 1) + causes.last()
+        val frames = MAX_FRAMES / shown.size
+        return shown.withIndex().joinToString("\n") { (i, e) ->
+            val trace = e.stackTrace
+            (if (i == 0) "" else "Caused by: ") + e.javaClass.name + message(e) +
+                trace.take(frames).joinToString("") { "\n  at $it" } +
+                if (trace.size > frames) "\n  ... ${trace.size - frames} more" else ""
+        }
+    }
+
+    private fun message(e: Throwable): String {
+        // JSON errors quote the text they couldn't read, which can be a decrypted message, and an
+        // error wrapped around one repeats it.
+        if (generateSequence(e) { it.cause }.take(20).any { it is org.json.JSONException }) return ""
+        val m = e.message?.replace(ADDRESS, "<address>")?.replace(KEY, "<hidden>") ?: return ""
+        return ": " + m.replace('\n', ' ').take(300)
     }
 }
 
@@ -135,7 +228,36 @@ class AppContainer(private val app: Application) {
         override suspend fun onEnvelope(payload: String) = onReceived(chat.receive(null, payload))
         override fun onFileStored() = kickMedia()
     })
-    val updater = Updater(app, settings)
+    /** Audio and video calls. They need the laptop relay to be on. */
+    val calls = CallManager(app, object : CallManager.Host {
+        override suspend fun laptop() = laptopIfHeard()
+        override suspend fun sendSignal(json: JSONObject): Boolean {
+            val env = chat.signalEnvelope(json) ?: return false
+            // Both ways at once, for speed; the copy that arrives second is dropped as a repeat.
+            val sentDirectly = direct.sendQuick(env.payload)
+            val laptop = if (laptopConnected.value) relay.laptop() else null
+            if (laptop != null && relay.publish(env.topic, env.payload, laptop) is NtfyClient.PublishResult.Ok) return true
+            return relay.publish(env.topic, env.payload) is NtfyClient.PublishResult.Ok || sentDirectly
+        }
+        override suspend fun addNotice(text: String) = chat.addNotice(text)
+        override suspend fun peerName() = chat.currentPeer()?.name ?: "them"
+        override fun stopOtherAudio() {
+            appScope.launch(Dispatchers.Main) {
+                voiceRecorder.cancel()
+                voicePlayer.stop()
+            }
+        }
+        override suspend fun missed(video: Boolean, at: Long) {
+            val name = chat.currentPeer()?.name ?: return
+            chat.addNotice((if (video) "Missed video call" else "Missed voice call") + " · ${Format.time(at)}")
+            Notifications.missedCall(app, name, video)
+        }
+    })
+    val updater = Updater(app, settings, appScope) {
+        // Installing closes Nook, which would lose these.
+        backupRunning.value || draft.text.isNotBlank() || pickedPhoto.value != null ||
+            pickedStack.value.isNotEmpty() || pickedFile.value != null || calls.state.value != null
+    }
 
     /** True while "Pair again" is showing the pairing screen over an existing chat. */
     val repairing = MutableStateFlow(false)
@@ -224,6 +346,11 @@ class AppContainer(private val app: Application) {
             } finally {
                 _ready.value = true
             }
+        }
+        // An update that was on its way when Nook was closed carries on.
+        appScope.launch {
+            ready.first { it }
+            updater.resume()
         }
         appScope.launch { runOutbox() }
         appScope.launch { runMedia() }
@@ -489,6 +616,7 @@ class AppContainer(private val app: Application) {
         r.pet?.let { onPeerPet(it) }
         r.laptop?.let { onPeerLaptop(it) }
         r.signal?.let { s -> appScope.launch { direct.onSignal(s) } }
+        r.call?.let { calls.onSignal(it) }
         if (r.confirms) chat.currentPeer()?.let { settings.relayConfirmedFor = it.pairedAt }
         r.resend?.let {
             chat.sendMediaAgain(it)
@@ -1002,6 +1130,7 @@ class AppContainer(private val app: Application) {
         peerPhoto.value = null
         KeyVault.destroy(app)
         settings.clear()
+        CrashLog.clear(app)
         Notifications.cancelAll(app)
         Notifications.removeShortcuts(app)
     }

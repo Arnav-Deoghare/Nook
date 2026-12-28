@@ -1,5 +1,7 @@
 package com.arnav.nook.crypto
 
+import com.arnav.nook.transport.CallManager
+import com.arnav.nook.transport.DirectLink
 import com.arnav.nook.data.ChatRepository
 import com.arnav.nook.data.VideoPrep
 import com.arnav.nook.util.Format
@@ -308,5 +310,28 @@ class CryptoTest {
             val q = VideoPrep.qualityFor(ms, false, ChatRepository.MAX_NTFY_SH_BYTES)!!
             assertTrue((q.bitrate + 135_000L) * ms / 8000 <= ChatRepository.MAX_NTFY_SH_BYTES)
         }
+    }
+
+    @Test
+    fun callRelayPasswordMatchesTheLaptop() {
+        // The laptop's setup script makes the same key, so this value must never change.
+        assertEquals(
+            "53a01f0f5d86f504af1fc30eb817b559d4e92c3ea1c5ac2038668d26867c8832", CallManager.relayPassword(" tk_abcdefghijklmnopqrstuvwxyz123 \n"),
+        )
+    }
+
+    @Test
+    fun callOfferAlwaysFitsInOneMessage() {
+        val random = java.util.Random(1)
+        val addresses = (1..60).joinToString("") {
+            "a=candidate:${random.nextInt(Int.MAX_VALUE)} 1 udp ${random.nextInt(Int.MAX_VALUE)} 2401:${random.nextInt(9999)}:" +
+                "${random.nextInt(9999)}::${random.nextInt(9999)} ${random.nextInt(65535)} typ host\r\n"
+        }
+        val relay = "a=candidate:1 1 udp 2 192.0.2.1 49152 typ relay raddr 0.0.0.0 rport 0\r\n"
+        val packed = CallManager.fit("v=0\r\n$addresses$relay")
+        assertTrue(packed.length + 150 <= Session.MAX_PLAINTEXT)
+        val back = DirectLink.unpack(packed)!!
+        assertTrue(relay in back)
+        assertTrue("typ host" in back)
     }
 }

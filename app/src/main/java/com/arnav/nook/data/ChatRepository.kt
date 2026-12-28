@@ -39,6 +39,8 @@ class Received(
     val pet: Int? = null,
     /** An offer or answer for the direct link (see [com.arnav.nook.transport.DirectLink]). */
     val signal: JSONObject? = null,
+    /** Something about a call: ringing, answering, hanging up (see [com.arnav.nook.transport.CallManager]). */
+    val call: JSONObject? = null,
     /** The laptop relay as the other phone has it set up, which also means that phone listens there. */
     val laptop: LaptopRelay? = null,
     /** They reacted to this message of mine with this emoji. */
@@ -106,6 +108,8 @@ class PeerTheme(
  *                                        pairing or updating, and whenever it changes. Never shown as a notice.
  *   {"t":"rt","k","sid","ts","sdp"}      direct link setup: k = "o" offer or "a" answer, sid = attempt id,
  *                                        sdp = compressed WebRTC session description. Never shown in the chat.
+ *   {"t":"cl","k","c","ts",...}          a call: ringing, answering, hanging up. Described in CallManager. Sent
+ *                                        at once and never queued, because a late one is useless.
  *   {"t":"ls","u","k","at"}              laptop relay: u = its address ("" = none), k = access token, at = when
  *                                        it was set. Sent once this phone is connected to it, so it also
  *                                        means "I listen there". Shared so only one person has to type it.
@@ -738,6 +742,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                 return Received(typing = kotlin.math.abs(now - ts) < 20_000)
             }
             "rt" -> return Received(signal = json)
+            "cl" -> return Received(call = json)
             "ls" -> {
                 val url = json.optString("u")
                 if (url.isBlank() || url.startsWith("https://")) {
@@ -1225,7 +1230,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         private const val MAX_RECEIPT = 40
 
         /** Types whose loss doesn't matter, or that would answer each other for ever. */
-        private val NO_RECEIPT = setOf("lk", "ty", "rt")
+        private val NO_RECEIPT = setOf("lk", "ty", "rt", "cl")
 
         /** Names an envelope in a receipt. */
         fun envelopeId(payload: String): String = MediaCrypto.digest(payload.trim().toByteArray()).take(24)

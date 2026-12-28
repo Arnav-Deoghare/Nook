@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import com.arnav.nook.ui.theme.LocalBubbleColors
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
@@ -106,6 +107,8 @@ fun ChatTopBar(
     /** Notifications hidden right now; the bell button hides them for an hour or brings them back. */
     muted: Boolean = false,
     onToggleMute: () -> Unit = {},
+    /** Starts a call, with video or without. Null hides the button, when no laptop relay is set up. */
+    onCall: ((video: Boolean) -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     // Flat header on the page colour with a thin line under it.
@@ -158,6 +161,24 @@ fun ChatTopBar(
                     }
                 }
             }
+            if (onCall != null) {
+                var pick by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { pick = true }) { Icon(Icons.Filled.Call, contentDescription = "Call $name") }
+                    NookMenu(expanded = pick, onDismissRequest = { pick = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Voice call") },
+                            leadingIcon = { Icon(Icons.Filled.Call, null) },
+                            onClick = { pick = false; onCall(false) },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Video call") },
+                            leadingIcon = { Icon(NookIcons.Videocam, null) },
+                            onClick = { pick = false; onCall(true) },
+                        )
+                    }
+                }
+            }
             IconButton(onClick = onToggleMute) {
                 Icon(
                     if (muted) NookIcons.BellOff else Icons.Filled.Notifications,
@@ -165,10 +186,16 @@ fun ChatTopBar(
                     tint = if (muted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 )
             }
-            IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "Search") }
+            // With the call button there, their name needs the room: search moves into the menu.
+            if (onCall == null) IconButton(onClick = onSearch) { Icon(Icons.Filled.Search, contentDescription = "Search") }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
                 NookMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (onCall != null) DropdownMenuItem(
+                        text = { Text("Search") },
+                        leadingIcon = { Icon(Icons.Filled.Search, null) },
+                        onClick = { menu = false; onSearch() },
+                    )
                     DropdownMenuItem(
                         text = { Text("Starred messages") },
                         leadingIcon = { Icon(Icons.Filled.Star, null) },

@@ -5,7 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.app.Activity
+import android.app.KeyguardManager
 import android.widget.Toast
+import com.arnav.nook.chat.CallScreen
 import com.arnav.nook.chat.InstagramLink
 import com.arnav.nook.chat.sendReelWithPreview
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +32,8 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.arnav.nook.lock.LockScreen
+import com.arnav.nook.transport.CallState
+import com.arnav.nook.transport.Notifications
 import com.arnav.nook.ui.theme.NookTheme
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -38,6 +42,10 @@ open class MainActivity : FragmentActivity() {
 
     private val locked = mutableStateOf(false)
     private var promptShowing = false
+
+    /** Shows nothing while Nook goes back behind the lock screen after a call. */
+    private val blank = mutableStateOf(false)
+    private var callCovers = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -67,16 +75,47 @@ open class MainActivity : FragmentActivity() {
             }
         }
 
-        if (savedInstanceState == null) takeShare(intent)
+        // A call may show above the lock screen, but only while it covers the whole of Nook: with the
+        // call made small, the chat is what would show.
+        lifecycleScope.launch {
+            combine(container.calls.state, container.calls.minimized) { c, small -> c to (c != null && !small) }
+                .collect { (c, covers) ->
+                    val keyguard = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+                    if (!covers && keyguard && callCovers) {
+                        blank.value = true
+                        moveTaskToBack(true)
+                    }
+                    callCovers = covers
+                    setShowWhenLocked(covers)
+                    setTurnScreenOn(c?.phase == CallState.Phase.INCOMING)
+                    if (covers && (c?.camera == true || c?.theirCamera == true)) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+        }
+
+        if (savedInstanceState == null) {
+            takeShare(intent)
+            takeCall(intent)
+        }
 
         setContent {
             val dark by container.settings.dark.collectAsState()
             val accent by container.settings.accent.collectAsState()
             val ready by container.ready.collectAsState()
             val isLocked by locked
+            val call by container.calls.state.collectAsState()
+            val callSmall by container.calls.minimized.collectAsState()
+            val peer by container.chat.peer.collectAsState(initial = null)
+            val hidden by blank
+            val onCall = call
             NookTheme(darkTheme = dark, accent = accent) {
                 when {
-                    !ready -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+                    // Before the lock: a call can be answered without opening the chat.
+                    onCall != null && !callSmall -> CallScreen(onCall, peer?.name.orEmpty())
+                    !ready || hidden -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
                     isLocked -> LockScreen(onUnlock = ::askToUnlock)
                     else -> NookApp()
                 }
@@ -88,6 +127,19 @@ open class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         takeShare(intent)
+        takeCall(intent)
+    }
+
+    /**
+     * Opened from a call notification. Any app can open this screen, so answering needs the call's
+     * random id, which only that notification knows.
+     */
+    private fun takeCall(intent: Intent?) {
+        val calls = appContainer.calls
+        val id = calls.state.value?.id ?: return
+        if (intent?.getStringExtra(Notifications.EXTRA_CALL) != id) return
+        calls.minimized.value = false
+        if (intent.action == Notifications.ACTION_ANSWER) calls.answerRequested.value = id
     }
 
     /** Something shared to Nook from another app: hand it to the chat to send. */
@@ -102,13 +154,16 @@ open class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        blank.value = false
         appContainer.startRelayIfPaired(this)
         appContainer.updater.checkIfDue(appContainer.appScope)
     }
 
     override fun onResume() {
         super.onResume()
-        if (locked.value) askToUnlock()
+        val calls = appContainer.calls
+        val callShown = calls.state.value != null && !calls.minimized.value
+        if (locked.value && !callShown) askToUnlock()
     }
 
     override fun onStop() {
