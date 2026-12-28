@@ -12,7 +12,7 @@ A private, end-to-end encrypted chat for exactly two Android phones. It has no a
 ## Features
 
 - **Pairing with one code:** One person taps **Invite someone** and gets a 12-character code, like `K7QF-29XM-TRB4`. The other taps **I have a code** and types it, and the phones connect. The code works once and expires after 10 minutes. It is never sent anywhere: each phone uses it to seal its public key on a one-time relay topic, so only someone who knows the code can join. QR scanning and copy-paste are still available under **Other ways**.
-- **Photos:** Tap **+** in the message box to send a photo from the gallery or take one with the camera, with an optional caption. Photos are shrunk to 1600 px and stripped of location and other metadata. Each photo is encrypted with its own key before upload, and the relay holds only the encrypted file. The key travels inside the normal encrypted message. On the phone, photos stay encrypted in Nook's private folder and are decoded only while on screen. **Save** puts a normal, unencrypted copy in Pictures/Nook.
+- **Photos:** Tap **+** in the message box to send a photo from the gallery or take one with the camera, with an optional caption. Photos are shrunk to 1600 px and stripped of location and other metadata. Each photo is encrypted with its own key before upload, and the relay holds only the encrypted file. The key travels inside the normal encrypted message. On the phone, photos stay encrypted in Nook's private folder and are decoded only while on screen. **Save** puts a normal, unencrypted copy in Pictures/Nook. After taking a photo or video with Nook's camera, the download button on the preview saves it to the phone (videos go to Movies/Nook) before you send it.
 - **View-once photos:** Turn on **View once** before sending. The other person can open it one time, with screenshots blocked. It is destroyed when they close it, and you see **Opened**. Your own copy is deleted as soon as it's sent.
 
 - **Chat:** Reply by swiping a message right (or long-press, then Reply). React with an emoji. Edit or delete your own messages for both of you. Star messages to keep them in one list. Search everything, on the phone.
@@ -21,9 +21,10 @@ A private, end-to-end encrypted chat for exactly two Android phones. It has no a
 - **Disappearing messages:** Set in Settings for both phones. New messages are removed from both phones after 1 hour, 24 hours, 7 days or 30 days. A notice in the chat shows who changed it.
 - **Voice notes:** Hold the mic button to record. Slide left to cancel, or slide up to lock and keep recording hands-free. Voice notes are compressed AAC, encrypted like photos, and show a waveform.
 - **Videos and files:** Pick a video from **+**. It's compressed to 720p, or smaller if it has to fit the relay, and cut to the first 60 seconds before sending. Any other file can be sent with **+ > File**. The size limit depends on the connection: 49 MB on a direct link, about 14 MB through your own relay, about 1.9 MB through ntfy.sh. Files open in your usual apps through a temporary copy, which is deleted afterwards.
-- **Notifications:** Reply straight from the notification, or mark the chat as read. The app icon shows a badge with the number of unread messages.
+- **Notifications:** Reply straight from the notification, or mark the chat as read. Messages, photos and files, voice notes, reels and reactions each vibrate differently. The app icon shows a badge with the number of unread messages.
 - **Select several messages:** Long-press a message, then tap others. Copy, star, share to another app, or delete them (for you, or for both if they're all yours).
 - **Message info:** Long-press a message, then tap Info, to see when it was sent, delivered and read.
+- **Chat pets:** Each of you can pick a pixel cat, dog, frog, slime, mushroom, ghost or dragon in **Settings > Customize**. Both wander, sit and nap on top of the message box on both phones. They do nothing else.
 - **Look and feel:** A short welcome on first launch, animated screen changes, grouped messages with delivery ticks, a floating date while scrolling, a jump-to-latest button with a count of new messages, and settings grouped with icons.
 
 ## Install (Windows)
@@ -74,7 +75,7 @@ app/src/main/java/com/arnav/nook/
   data/       ChatRepository, PhotoStore, SettingsStore, db/ (entities, DAOs, encrypted database)
   transport/  NtfyClient, RelayService (background), BootReceiver, ScheduleReceiver, Notifications
   pairing/    PairingScreen, InviteSession, QrCode, QrScanner
-  chat/       ChatScreen, Bubble, Composer, PhotoScreens, FindScreens (search + starred)
+  chat/       ChatScreen, Bubble, Composer, PhotoScreens, FindScreens (search + starred), Pets
   settings/   SettingsScreen, MyCodeScreen
   lock/       LockScreen
   ui/theme/   Theme

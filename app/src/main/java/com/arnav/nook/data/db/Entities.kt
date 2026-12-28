@@ -250,6 +250,9 @@ fun List<MessageEntity>.groupNotificationText(): String {
     return if (size == 1) first().notificationText() else "📷 $size photos" + (caption?.let { " · $it" } ?: "")
 }
 
+/** True for a shared Instagram reel or post. */
+val MessageEntity.isSharedPost: Boolean get() = sharedLink() != null
+
 /** The Instagram reel or post this message shares, sent as a photo of its preview or as plain text. */
 private fun MessageEntity.sharedLink(): InstagramLink? =
     if (kind == MessageEntity.KIND_PHOTO || kind == MessageEntity.KIND_NONE) InstagramLink.find(body) else null

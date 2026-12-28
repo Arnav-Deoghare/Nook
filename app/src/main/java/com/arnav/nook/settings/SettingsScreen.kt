@@ -44,6 +44,8 @@ import com.arnav.nook.crypto.BackupCrypto
 import com.arnav.nook.transport.Notifications
 import com.arnav.nook.transport.Updater
 import com.arnav.nook.ui.theme.Accents
+import com.arnav.nook.chat.PetNames
+import com.arnav.nook.chat.PetPicture
 import com.arnav.nook.ui.theme.ChatWallpaper
 import com.arnav.nook.ui.theme.WallpaperNames
 import com.arnav.nook.ui.theme.accentSwatch
@@ -169,6 +171,8 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
     val accent by s.accent.collectAsState()
     val wallpaper by s.wallpaper.collectAsState()
     val bubbleStyle by s.bubbleStyle.collectAsState()
+    val myPet by s.myPet.collectAsState()
+    val peerPet by s.peerPet.collectAsState()
     val tone by s.tone.collectAsState()
     val muteUntil by s.muteUntil.collectAsState()
     val quietHours by s.quietHours.collectAsState()
@@ -689,6 +693,22 @@ fun SettingsScreen(peer: PeerEntity, onBack: () -> Unit, onShowMyCode: () -> Uni
                 )
                 Spacer(Modifier.height(8.dp))
             }
+            Group("Chat pets") {
+                SectionLabel(NookIcons.StickerOutline, "Your pet", PetNames.getOrNull(myPet).orEmpty())
+                PetPicker(selected = myPet, onPick = { s.setMyPet(it); container.petChanged() })
+                Text(
+                    when {
+                        peerPet == SettingsStore.PET_UNKNOWN ->
+                            "You each pick one, and both show on both phones. ${peer.name}'s phone needs this version of Nook too."
+                        peerPet > 0 && peerPet < PetNames.size -> "${peer.name} has a ${PetNames[peerPet].lowercase()}. Both show on both phones."
+                        peerPet == 0 -> "${peer.name} hasn't picked one yet. Both show on both phones."
+                        else -> "${peer.name} has a pet that needs a newer Nook on this phone."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                )
+            }
             Spacer(Modifier.height(32.dp))
             }
             else -> SharedTabs(messages, peer.name, onOpenMedia = { viewingId = it.id })
@@ -1196,6 +1216,48 @@ private fun MiniBubble(mine: Boolean, style: Int) {
                     shape,
                 )
         )
+    }
+}
+
+/** No pet, or one of the built-in ones. */
+@Composable
+private fun PetPicker(selected: Int, onPick: (Int) -> Unit) {
+    val haptics = LocalHapticFeedback.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        for (row in PetNames.indices.chunked(4)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (i in row) {
+                    val chosen = i == selected
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .border(
+                                width = if (chosen) 2.dp else 1.dp,
+                                color = if (chosen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(16.dp),
+                            )
+                            .selectable(selected = chosen, role = Role.RadioButton) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onPick(i)
+                            }
+                            .padding(vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        PetPicture(i, Modifier.fillMaxWidth().height(32.dp))
+                        Spacer(Modifier.height(6.dp))
+                        Text(PetNames[i], style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                    }
+                }
+                // Keeps the tiles the same size if the last row isn't full.
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }
 

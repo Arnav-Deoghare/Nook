@@ -206,6 +206,7 @@ class AppContainer(private val app: Application) {
     private val mediaKick = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var lastTypingSent = 0L
     private var themeSendDelay: Job? = null
+    private var petSendDelay: Job? = null
 
     init {
         Notifications.createChannels(app, settings)
@@ -417,6 +418,28 @@ class AppContainer(private val app: Application) {
         }
     }
 
+    /**
+     * Your pet goes to the other phone, after a moment so that trying a few sends only the last one.
+     * Also called after pairing, when their phone doesn't know it yet.
+     */
+    fun petChanged() {
+        settings.setPetDirty(true)
+        petSendDelay?.cancel()
+        petSendDelay = appScope.launch {
+            delay(2_500L)
+            kickMedia()
+        }
+    }
+
+    /** Their phone said which pet they have. */
+    private fun onPeerPet(pet: Int) {
+        // The first time means their Nook has only now learned about pets, so it missed mine if I
+        // sent it before: say it again.
+        val first = settings.peerPet.value == SettingsStore.PET_UNKNOWN
+        settings.setPeerPet(pet)
+        if (first) petChanged()
+    }
+
     fun kickOutbox() {
         outboxKick.trySend(Unit)
     }
@@ -463,6 +486,7 @@ class AppContainer(private val app: Application) {
         }
         r.profile?.let { onPeerProfile(it) }
         r.theme?.let { onPeerTheme(it) }
+        r.pet?.let { onPeerPet(it) }
         r.laptop?.let { onPeerLaptop(it) }
         r.signal?.let { s -> appScope.launch { direct.onSignal(s) } }
         if (r.confirms) chat.currentPeer()?.let { settings.relayConfirmedFor = it.pairedAt }
@@ -475,7 +499,7 @@ class AppContainer(private val app: Application) {
         r.reaction?.let { (m, emoji) -> onReaction(m, emoji) }
         r.message?.let { m ->
             if (m.hasMedia) kickMedia()
-            onNewMessage(m.stackId)
+            onNewMessage(m)
         }
         // After the read receipt, if there is one: that confirms them too.
         relayReceiptKick.trySend(Unit)
@@ -490,7 +514,7 @@ class AppContainer(private val app: Application) {
         )
     }
 
-    private suspend fun onNewMessage(stackId: String?) {
+    private suspend fun onNewMessage(m: MessageEntity) {
         if (chatVisible.value) {
             if (chat.markRead(settings.readReceipts.value)) kickOutbox()
             return
@@ -501,10 +525,11 @@ class AppContainer(private val app: Application) {
         val groups = unread.groupBy { it.groupId }.values
         Notifications.message(
             app,
+            kind = Notifications.Kind.of(m),
             peerName = peer.name,
             lines = if (settings.notificationPreview.value) groups.map { it.groupNotificationText() to it.first().localAt } else null,
             unread = groups.size.coerceAtLeast(1),
-            silent = stackId != null && unread.count { it.stackId == stackId } > 1,
+            silent = m.stackId != null && unread.count { it.stackId == m.stackId } > 1,
         )
     }
 
@@ -747,6 +772,14 @@ class AppContainer(private val app: Application) {
                         if (settings.themeAt.value == at) settings.setThemeDirty(false)
                     } else {
                         wait = 30_000L
+                    }
+                }
+                if (settings.petDirty.value) {
+                    val pet = settings.myPet.value
+                    // False only while there's nobody to tell; the outbox takes it from there.
+                    if (chat.sendPet(pet)) {
+                        if (settings.myPet.value == pet) settings.setPetDirty(false)
+                        kickOutbox()
                     }
                 }
                 uploads@ for (m in chat.pendingUploads()) {

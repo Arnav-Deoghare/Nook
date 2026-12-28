@@ -26,6 +26,10 @@ import com.arnav.nook.MainActivity
 import com.arnav.nook.R
 import com.arnav.nook.appContainer
 import com.arnav.nook.data.SettingsStore
+import com.arnav.nook.data.db.MessageEntity
+import com.arnav.nook.data.db.hasMedia
+import com.arnav.nook.data.db.isSharedPost
+import com.arnav.nook.data.db.kind
 import com.arnav.nook.ui.theme.accentArgb
 
 object Notifications {
@@ -42,13 +46,33 @@ object Notifications {
     private const val CATEGORY_SHARE_TARGET = "com.arnav.nook.SHARE_TARGET"
 
     /**
-     * Android fixes a channel's sound once it exists, so each new sound choice gets a fresh
-     * channel ("messages", then "messages_1", "messages_2"…) and the old one is removed.
+     * What a notification is about. Each has its own channel, so it can be told apart by feel.
+     * [vibration] is in milliseconds: wait, buzz, wait, buzz…
      */
-    private fun messageChannelId(settings: SettingsStore): String {
-        val v = settings.toneVersion.value
-        return if (v == 0) CHANNEL_MESSAGES else "${CHANNEL_MESSAGES}_$v"
+    enum class Kind(val id: String, val title: String, val description: String, vararg val vibration: Long) {
+        TEXT("text", "Messages", "New messages. Two short buzzes.", 0, 80, 100, 80),
+        MEDIA("media", "Photos, videos and files", "One long buzz.", 0, 400),
+        VOICE("voice", "Voice notes", "A long buzz, then a short one.", 0, 300, 120, 80),
+        REEL("reel", "Reels and posts", "Three short buzzes.", 0, 80, 100, 80, 100, 80),
+        REACTION("reaction", "Reactions", "One short buzz.", 0, 80);
+
+        companion object {
+            fun of(m: MessageEntity): Kind = when {
+                m.isSharedPost -> REEL
+                m.kind == MessageEntity.KIND_VOICE -> VOICE
+                m.hasMedia -> MEDIA
+                else -> TEXT
+            }
+        }
     }
+
+    /**
+     * Android fixes a channel's sound and vibration once it exists, so each new sound choice gets
+     * fresh channels ("messages_text_0", then "messages_text_1"…) and the old ones are removed.
+     * To change a pattern in [Kind], change that kind's id too.
+     */
+    private fun channelId(kind: Kind, settings: SettingsStore): String =
+        "${CHANNEL_MESSAGES}_${kind.id}_${settings.toneVersion.value}"
 
     fun createChannels(context: Context, settings: SettingsStore) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -58,26 +82,36 @@ object Notifications {
                 setShowBadge(false)
             }
         )
-        val id = messageChannelId(settings)
-        nm.createNotificationChannel(
-            NotificationChannel(id, "Messages", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "New messages"
-                lockscreenVisibility = Notification.VISIBILITY_PRIVATE
-                when (val tone = settings.tone.value) {
-                    "" -> Unit // the phone's default notification sound
-                    SettingsStore.TONE_SILENT -> setSound(null, null)
-                    else -> setSound(
-                        Uri.parse(tone),
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build(),
-                    )
+        val before = nm.notificationChannels.filter { it.id.startsWith(CHANNEL_MESSAGES) }
+        // Up to Dec 2026 one channel ("messages" or "messages_3") covered everything.
+        val single = before.firstOrNull { it.id.removePrefix(CHANNEL_MESSAGES).matches(Regex("(_\\d+)?")) }
+        for (kind in Kind.entries) {
+            // Someone who turned these notifications off or down keeps that when the channel is replaced.
+            val replaced = before.firstOrNull { it.id.matches(Regex("${CHANNEL_MESSAGES}_${kind.id}_\\d+")) } ?: single
+            val importance = replaced?.importance ?: NotificationManager.IMPORTANCE_HIGH
+            nm.createNotificationChannel(
+                NotificationChannel(channelId(kind, settings), kind.title, importance).apply {
+                    description = kind.description
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                    vibrationPattern = kind.vibration
+                    when (val tone = settings.tone.value) {
+                        "" -> Unit // the phone's default notification sound
+                        SettingsStore.TONE_SILENT -> setSound(null, null)
+                        else -> setSound(
+                            Uri.parse(tone),
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build(),
+                        )
+                    }
                 }
-            }
-        )
-        for (old in nm.notificationChannels) {
-            if (old.id.startsWith(CHANNEL_MESSAGES) && old.id != id) nm.deleteNotificationChannel(old.id)
+            )
+        }
+        val current = Kind.entries.map { channelId(it, settings) }
+        for (old in before) {
+            // Marking the chat as Priority makes Android add its own "<channel> : chat"; leave that be.
+            if (current.none { old.id == it || old.id.startsWith("$it : ") }) nm.deleteNotificationChannel(old.id)
         }
     }
 
@@ -180,12 +214,13 @@ object Notifications {
      * The new-message notification, shown as a conversation with the other person (so it can be
      * prioritised or opened as a chat bubble). [lines] are the unread messages (oldest first) when
      * previews are on, or null when they're off, in which case it only says "New message".
+     * [kind] is what the newest message is, which decides how the phone vibrates.
      * Reply and Mark as read work without opening Nook. It makes no sound while muted or in quiet hours.
      */
-    fun message(context: Context, peerName: String, lines: List<Pair<String, Long>>?, unread: Int, silent: Boolean = false) {
+    fun message(context: Context, kind: Kind, peerName: String, lines: List<Pair<String, Long>>?, unread: Int, silent: Boolean = false) {
         val settings = context.appContainer.settings
         if (settings.hideUntil.value > System.currentTimeMillis()) return
-        val channel = messageChannelId(settings)
+        val channel = channelId(kind, settings)
         publishShortcut(context, peerName)
         val icon = avatar(context, peerName)
         val them = peerPerson(context, peerName, icon)
@@ -267,7 +302,7 @@ object Notifications {
     fun reaction(context: Context, peerName: String, text: String) {
         val settings = context.appContainer.settings
         if (settings.hideUntil.value > System.currentTimeMillis()) return
-        val channel = messageChannelId(settings)
+        val channel = channelId(Kind.REACTION, settings)
         post(
             context, REACTION_ID,
             NotificationCompat.Builder(context, channel)

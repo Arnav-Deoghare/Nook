@@ -26,6 +26,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -383,31 +384,49 @@ class PhotoStore(private val context: Context) {
     suspend fun saveToPhone(m: MessageEntity): Boolean {
         if (m.viewOnce) return false
         val bytes = jpeg(m) ?: return false
-        return withContext(Dispatchers.IO) {
+        return writeToPhone(m.kind, displayName(m), mimeOf(m)) { it.write(bytes) }
+    }
+
+    /** Saves a photo just taken with Nook's camera to Pictures/Nook, before (or without) sending it. */
+    suspend fun saveCaptured(photo: Bitmap): Boolean =
+        writeToPhone(MessageEntity.KIND_PHOTO, "Nook_${stamp(System.currentTimeMillis())}.jpg", "image/jpeg") {
+            check(photo.compress(Bitmap.CompressFormat.JPEG, 95, it))
+        }
+
+    /** Same for a video just recorded with Nook's camera: the recording itself, to Movies/Nook. */
+    suspend fun saveCaptured(video: Uri): Boolean =
+        writeToPhone(MessageEntity.KIND_VIDEO, "Nook_${stamp(System.currentTimeMillis())}.mp4", "video/mp4") { out ->
+            checkNotNull(context.contentResolver.openInputStream(video)).use { it.copyTo(out) }
+        }
+
+    /** Adds a file to the phone's own gallery or downloads. If writing fails, nothing is left behind. */
+    private suspend fun writeToPhone(kind: Int, name: String, mime: String, write: (OutputStream) -> Unit): Boolean =
+        withContext(Dispatchers.IO) {
+            val resolver = context.contentResolver
+            var uri: Uri? = null
             try {
-                val resolver = context.contentResolver
-                val (collection, folder) = when (m.kind) {
+                val (collection, folder) = when (kind) {
                     MessageEntity.KIND_PHOTO -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "Pictures/Nook"
                     MessageEntity.KIND_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "Movies/Nook"
                     else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to "Download/Nook"
                 }
                 val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName(m))
-                    put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(m))
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
                     put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-                val uri = resolver.insert(collection, values) ?: return@withContext false
-                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                uri = checkNotNull(resolver.insert(collection, values))
+                checkNotNull(resolver.openOutputStream(uri)).use(write)
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 true
             } catch (e: Exception) {
+                uri?.let { try { resolver.delete(it, null, null) } catch (_: Exception) {} }
                 false
             }
         }
-    }
 
     /**
      * Puts a short-lived readable copy in Nook's private cache and returns a link another app can
@@ -440,9 +459,12 @@ class PhotoStore(private val context: Context) {
         else -> "application/octet-stream"
     }
 
+    private fun stamp(at: Long): String =
+        java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(at))
+
     private fun displayName(m: MessageEntity): String {
         m.mediaName?.let { return it }
-        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date(m.sentAt))
+        val stamp = stamp(m.sentAt)
         return when (m.kind) {
             MessageEntity.KIND_PHOTO -> "Nook_$stamp." + when (m.mediaMime) {
                 "image/gif" -> "gif"

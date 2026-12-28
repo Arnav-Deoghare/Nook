@@ -53,6 +53,9 @@ class SettingsStore(context: Context) {
     private val _profileDirty = bool(PROFILE_DIRTY, false)
     private val _themeDirty = bool(THEME_DIRTY, false)
     private val _themeAt = long(THEME_AT, 0L)
+    private val _myPet = int(MY_PET, 0)
+    private val _peerPet = int(PEER_PET, PET_UNKNOWN)
+    private val _petDirty = bool(PET_DIRTY, true)
     private val _showConnectionType = bool(SHOW_CONNECTION_TYPE, false)
     private val _laptop = MutableStateFlow(
         LaptopRelay(
@@ -117,6 +120,12 @@ class SettingsStore(context: Context) {
     val themeDirty: StateFlow<Boolean> = _themeDirty
     /** When the chat's look last changed, on either phone (epoch millis). The newer change wins. */
     val themeAt: StateFlow<Long> = _themeAt
+    /** The pets in the chat, as positions in [com.arnav.nook.chat.PetNames]: yours, and theirs as their phone sent it. */
+    val myPet: StateFlow<Int> = _myPet
+    /** [PET_UNKNOWN] until their phone first says, which one with an older Nook never does. */
+    val peerPet: StateFlow<Int> = _peerPet
+    /** The other phone hasn't been sent your pet yet. Starts true, so an updated Nook says so once by itself. */
+    val petDirty: StateFlow<Boolean> = _petDirty
 
     fun setDark(v: Boolean) { _dark.value = v; prefs.edit().putBoolean(DARK, v).apply() }
     fun setAppLock(v: Boolean) { _appLock.value = v; prefs.edit().putBoolean(APP_LOCK, v).apply() }
@@ -142,6 +151,9 @@ class SettingsStore(context: Context) {
     fun setProfileDirty(v: Boolean) { _profileDirty.value = v; prefs.edit().putBoolean(PROFILE_DIRTY, v).apply() }
     fun setThemeDirty(v: Boolean) { _themeDirty.value = v; prefs.edit().putBoolean(THEME_DIRTY, v).apply() }
     fun setThemeAt(v: Long) { _themeAt.value = v; prefs.edit().putLong(THEME_AT, v).apply() }
+    fun setMyPet(v: Int) { _myPet.value = v; prefs.edit().putInt(MY_PET, v).apply() }
+    fun setPeerPet(v: Int) { _peerPet.value = v; prefs.edit().putInt(PEER_PET, v).apply() }
+    fun setPetDirty(v: Boolean) { _petDirty.value = v; prefs.edit().putBoolean(PET_DIRTY, v).apply() }
     fun setLastUpdateCheck(v: Long) { _lastUpdateCheck.value = v; prefs.edit().putLong(LAST_UPDATE_CHECK, v).apply() }
 
     fun setLastBackup(v: Long) { _lastBackup.value = v; prefs.edit().putLong(LAST_BACKUP, v).apply() }
@@ -256,6 +268,7 @@ class SettingsStore(context: Context) {
     companion object {
         const val DEFAULT_RELAY = "https://ntfy.sh"
         const val WALLPAPER_PHOTO = 99
+        const val PET_UNKNOWN = -1
         const val TONE_SILENT = "silent"
         const val MUTE_ALWAYS = Long.MAX_VALUE
         private const val DARK = "dark"
@@ -296,6 +309,9 @@ class SettingsStore(context: Context) {
         private const val PROFILE_DIRTY = "profile_dirty"
         private const val THEME_DIRTY = "theme_dirty"
         private const val THEME_AT = "theme_at"
+        private const val MY_PET = "my_pet"
+        private const val PEER_PET = "peer_pet"
+        private const val PET_DIRTY = "pet_dirty"
 
         /**
          * An Instagram username from whatever was typed or pasted: "@sam.k", "sam.k" or a profile
@@ -307,6 +323,6 @@ class SettingsStore(context: Context) {
             s = s.removePrefix("@").trim().trimEnd('/')
             return if (Regex("[A-Za-z0-9._]{1,30}").matches(s)) s.lowercase() else ""
         }
-        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR, LAST_BACKUP, BACKUP_REMINDED)
+        private val PHONE_ONLY = setOf(ASKED_BATTERY, LAST_UPDATE_CHECK, RESTORE_PENDING, THEME_DIRTY, PET_DIRTY, LAPTOP_TOLD, LAPTOP_CURSOR, LAST_BACKUP, BACKUP_REMINDED)
     }
 }

@@ -85,10 +85,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Nook's own camera. A photo goes straight into memory: no other app sees it and it is never
- * written to a file or the gallery. Gallery button bottom-left, shutter in the middle, flip on the right.
+ * Nook's own camera. A photo goes straight into memory: no other app sees it, and it only reaches
+ * the gallery if you tap save on the preview. Gallery button bottom-left, shutter in the middle, flip on the right.
  * Tap the shutter for a photo; hold it to record a video, which stops when you let go (or at the
- * video limit). The video goes to Nook's private scratch folder, never the gallery.
+ * video limit). The video goes to Nook's private scratch folder, and likewise the gallery only if you save it.
  */
 @Composable
 fun CameraScreen(

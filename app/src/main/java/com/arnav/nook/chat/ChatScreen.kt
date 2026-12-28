@@ -203,6 +203,10 @@ fun ChatScreen(
     val wallpaperPhoto by container.wallpaperPhoto.collectAsState()
     val wallpaperImage = remember(wallpaperPhoto) { wallpaperPhoto?.asImageBitmap() }
     val dark by container.settings.dark.collectAsState()
+    val myPet by container.settings.myPet.collectAsState()
+    val peerPet by container.settings.peerPet.collectAsState()
+    // The messages stop above the pets, so a pet never covers one.
+    val petRoom = if (hasPet(myPet, peerPet)) PetStripHeight else 0.dp
 
     // A slow clock so disappearing messages vanish on time, plus a wake-up when "typing…" runs out.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -799,7 +803,9 @@ fun ChatScreen(
                 LazyColumn(
                     state = listState,
                     reverseLayout = true,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = petRoom),
                     contentPadding = PaddingValues(vertical = 8.dp),
                 ) {
                     items(rows, key = { it.key }, contentType = { it::class }) { row ->
@@ -828,6 +834,8 @@ fun ChatScreen(
                     }
                 }
 
+                PetStrip(mine = myPet, theirs = peerPet, modifier = Modifier.align(Alignment.BottomCenter))
+
                 // Floating date while scrolling.
                 val day = floatingDay
                 androidx.compose.animation.AnimatedVisibility(
@@ -845,7 +853,7 @@ fun ChatScreen(
                     onClick = { scope.launch { listState.animateScrollToItem(0) } },
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 16.dp, bottom = 12.dp),
+                        .padding(end = 16.dp, bottom = 12.dp + petRoom),
                 )
             }
 
@@ -1001,7 +1009,7 @@ fun ChatScreen(
             CameraScreen(
                 onClose = { cameraOpen = false },
                 onCaptured = { bitmap -> container.pickedPhoto.value = PhotoSource.Camera(bitmap) },
-                onVideo = { uri -> container.pickedPhoto.value = PhotoSource.Video(uri) },
+                onVideo = { uri -> container.pickedPhoto.value = PhotoSource.Video(uri, captured = true) },
                 onPickGallery = launchGallery,
             )
         }

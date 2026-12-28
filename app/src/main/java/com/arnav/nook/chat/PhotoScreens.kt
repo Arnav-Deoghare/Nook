@@ -56,6 +56,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
@@ -131,13 +132,16 @@ import com.arnav.nook.data.ChatRepository
 import com.arnav.nook.data.VideoPrep
 import com.arnav.nook.data.db.MessageEntity
 import com.arnav.nook.data.db.kind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Where the photo being sent came from. */
 sealed class PhotoSource {
     class Gallery(val uri: Uri) : PhotoSource()
     class Camera(val bitmap: Bitmap) : PhotoSource()
-    class Video(val uri: Uri) : PhotoSource()
+    /** [captured]: just recorded with Nook's camera, so there's no copy of it in the gallery yet. */
+    class Video(val uri: Uri, val captured: Boolean = false) : PhotoSource()
 }
 
 /** Preview of a picked or captured photo, with a caption box and the view-once "1" toggle. */
@@ -164,6 +168,35 @@ fun PhotoComposeScreen(
     var editor by remember { mutableStateOf<String?>(null) } // "crop" or "draw"
     var sending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // Only what Nook's own camera took can be saved here; anything picked is already on the phone.
+    val captured = source is PhotoSource.Camera || (source is PhotoSource.Video && source.captured)
+    var saving by remember { mutableStateOf(false) }
+    // Cropping or drawing makes a new picture, which can be saved again.
+    var saved by remember(source, edited) { mutableStateOf(false) }
+    val save = {
+        if (!saving && !saved) {
+            saving = true
+            val changed = edited
+            // Not tied to this screen, so sending straight after tapping save can't cut it short.
+            container.appScope.launch {
+                val ok = when {
+                    changed != null -> container.photos.saveCaptured(changed)
+                    source is PhotoSource.Camera -> container.photos.saveCaptured(source.bitmap)
+                    source is PhotoSource.Video -> container.photos.saveCaptured(source.uri)
+                    else -> false
+                }
+                withContext(Dispatchers.Main) {
+                    saving = false
+                    if (ok && edited === changed) saved = true
+                    Toast.makeText(
+                        context,
+                        if (ok) savedMessage(if (isVideo) MessageEntity.KIND_VIDEO else MessageEntity.KIND_PHOTO) else "Couldn't save",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+    }
 
     LaunchedEffect(source, muted) {
         failed = null
@@ -293,6 +326,16 @@ fun PhotoComposeScreen(
                 .align(Alignment.TopEnd),
         ) {
             val round = Modifier.padding(start = 6.dp).background(Color.Black.copy(alpha = 0.45f), CircleShape)
+            // Works while a video is still being prepared, and when it turns out too long to send.
+            if (captured) {
+                IconButton(onClick = { save() }, enabled = !saving && !saved, modifier = round) {
+                    Icon(
+                        if (saved) Icons.Filled.Check else NookIcons.Download,
+                        contentDescription = if (saved) "Saved to phone" else "Save to phone",
+                        tint = Color.White.copy(alpha = if (saving) 0.4f else 1f),
+                    )
+                }
+            }
             if (isVideo) {
                 IconButton(onClick = { muted = !muted }, modifier = round) {
                     Icon(
@@ -1321,7 +1364,9 @@ fun VideoPlayer(id: String, bytes: ByteArray, modifier: Modifier, play: Boolean 
     }
 }
 
-fun savedMessage(m: MessageEntity): String = when (m.kind) {
+fun savedMessage(m: MessageEntity): String = savedMessage(m.kind)
+
+fun savedMessage(kind: Int): String = when (kind) {
     MessageEntity.KIND_PHOTO -> "Saved to Pictures/Nook (not encrypted there)"
     MessageEntity.KIND_VIDEO -> "Saved to Movies/Nook (not encrypted there)"
     else -> "Saved to Download/Nook (not encrypted there)"

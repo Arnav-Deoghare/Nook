@@ -35,6 +35,8 @@ class Received(
     val profile: PeerProfile? = null,
     /** Their phone changed the chat's look, which applies to both phones. */
     val theme: PeerTheme? = null,
+    /** The pet they picked for the chat, a position in [com.arnav.nook.chat.PetNames]. */
+    val pet: Int? = null,
     /** An offer or answer for the direct link (see [com.arnav.nook.transport.DirectLink]). */
     val signal: JSONObject? = null,
     /** The laptop relay as the other phone has it set up, which also means that phone listens there. */
@@ -100,6 +102,8 @@ class PeerTheme(
  *                                        the chat's look, shared by both phones: dk = dark, a = accent,
  *                                        bs = bubble style, w = wallpaper, at = when it changed; u/k/h =
  *                                        the wallpaper photo (encrypted on the relay) when w is a photo.
+ *   {"t":"pe","p"}                       my pet in the chat, a position in PetNames (0 = none). Sent once after
+ *                                        pairing or updating, and whenever it changes. Never shown as a notice.
  *   {"t":"rt","k","sid","ts","sdp"}      direct link setup: k = "o" offer or "a" answer, sid = attempt id,
  *                                        sdp = compressed WebRTC session description. Never shown in the chat.
  *   {"t":"ls","u","k","at"}              laptop relay: u = its address ("" = none), k = access token, at = when
@@ -431,6 +435,11 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
         }
     }
 
+    /** Queues my choice of pet for the other phone. */
+    suspend fun sendPet(pet: Int): Boolean = lock.withLock {
+        db.withTransaction { enqueue(JSONObject().put("t", "pe").put("p", pet)) }
+    }
+
     /** Sets the disappearing timer for both phones and leaves a notice in the chat. */
     suspend fun setDisappearing(seconds: Long) {
         lock.withLock {
@@ -723,6 +732,7 @@ class ChatRepository(private val db: NookDatabase, private val photos: PhotoStor
                     ),
                 )
             }
+            "pe" -> return Received(pet = json.optInt("p", 0).coerceAtLeast(0))
             "ty" -> {
                 val ts = json.optLong("ts")
                 return Received(typing = kotlin.math.abs(now - ts) < 20_000)
